@@ -3742,7 +3742,7 @@ function Dispatch(){
   const [depots,setDepots]=useState([]);
   const [depotAllotments,setDepotAllotments]=useState({});
   const [woAllotments,setWoAllotments]=useState({});
-  const [woSent,setWoSent]=useState({sent:{},ret:{}});
+  const [woSent,setWoSent]=useState({sent:{},ret:{},sentD:{},retD:{}});
   const [woTol,setWoTol]=useState(1);
   const df=(k,v)=>setDForm(p=>({...p,[k]:v}));
   const load=useCallback(async()=>{
@@ -3759,14 +3759,14 @@ function Dispatch(){
     setDepots(dep||[]); setWoAllotments(woa||[]);
     try{
       const [allD,allR,WS]=await Promise.all([
-        fetchAllRows((a,b)=>sb.from('supplyco_dispatches').select('id,work_order_id,qty_bags').not('work_order_id','is',null).order('id').range(a,b)),
-        fetchAllRows((a,b)=>sb.from('product_returns').select('id,work_order_id,qty_bags').not('work_order_id','is',null).order('id').range(a,b)).catch(()=>[]),
+        fetchAllRows((a,b)=>sb.from('supplyco_dispatches').select('id,work_order_id,depot_name,qty_bags').not('work_order_id','is',null).order('id').range(a,b)),
+        fetchAllRows((a,b)=>sb.from('product_returns').select('id,work_order_id,source_name,qty_bags').not('work_order_id','is',null).order('id').range(a,b)).catch(()=>[]),
         loadWoaSettings(),
       ]);
-      const sent={},ret={};
-      allD.forEach(x=>{ const k=String(x.work_order_id); sent[k]=(sent[k]||0)+Number(x.qty_bags); });
-      allR.forEach(x=>{ const k=String(x.work_order_id); ret[k]=(ret[k]||0)+Number(x.qty_bags); });
-      setWoSent({sent,ret}); setWoTol(Number(WS.tolerance_pct)||0);
+      const sent={},ret={},sentD={},retD={};
+      allD.forEach(x=>{ const k=String(x.work_order_id); sent[k]=(sent[k]||0)+Number(x.qty_bags); const kd=k+'|'+x.depot_name; sentD[kd]=(sentD[kd]||0)+Number(x.qty_bags); });
+      allR.forEach(x=>{ const k=String(x.work_order_id); ret[k]=(ret[k]||0)+Number(x.qty_bags); const kd=k+'|'+x.source_name; retD[kd]=(retD[kd]||0)+Number(x.qty_bags); });
+      setWoSent({sent,ret,sentD,retD}); setWoTol(Number(WS.tolerance_pct)||0);
     }catch(e){ console.error('Work order balance failed:',e.message); }
     setLoading(false);
   },[periodStart,periodEnd]);
@@ -3782,16 +3782,45 @@ function Dispatch(){
     return Math.max(0,(Number(wo.total_pkts)||0)-netBags*ppb);
   };
   const woComplete=(wo)=>{ const total=Number(wo.total_pkts)||0; return total>0&&woPending(wo)<=total*woTol/100; };
-  const woChoices=workOrders.filter(w=>!woComplete(w)&&(!dForm.scheme||w.scheme===dForm.scheme));
+  const depotPending=(wo,depotName)=>{
+    const all=Array.isArray(woAllotments)?woAllotments:[];
+    const al=all.filter(a=>String(a.work_order_id)===String(wo.id)&&a.depot&&a.depot.name===depotName);
+    if(al.length===0) return 0;
+    const allotted=al.reduce((s,a)=>s+Number(a.allotted_pkts||0),0);
+    const ppb=Number(productForScheme(wo.scheme)?.packets_per_bag)||1;
+    const k=String(wo.id)+'|'+depotName;
+    const netBags=(woSent.sentD[k]||0)-(woSent.retD[k]||0);
+    return Math.max(0,allotted-netBags*ppb);
+  };
+  const woChoices=workOrders.filter(w=>!woComplete(w)&&(!dForm.scheme||w.scheme===dForm.scheme)&&(!dForm.depot_name||depotPending(w,dForm.depot_name)>0));
+  const depotChoices=depots.filter(d=>{
+    if(dForm.work_order_id){ const w=workOrders.find(x=>String(x.id)===String(dForm.work_order_id)); return !!w&&depotPending(w,d.name)>0; }
+    return workOrders.some(w=>!woComplete(w)&&(!dForm.scheme||w.scheme===dForm.scheme)&&depotPending(w,d.name)>0);
+  });
 
   const saveDispatch=async()=>{
-    if(!dForm.invoice_no||!dForm.depot_name||!dForm.qty_bags||!dForm.scheme) return alert('Scheme, invoice, depot and quantity required.');
+    const miss=[];
+    if(!dForm.date) miss.push('Date');
+    if(!dForm.scheme) miss.push('Scheme');
+    if(!String(dForm.invoice_no).trim()) miss.push('Invoice no.');
+    if(!dForm.work_order_id) miss.push('Work order');
+    if(!dForm.depot_name) miss.push('Depot');
+    if(!dForm.qty_bags) miss.push('Bags dispatched');
+    if(!String(dForm.vehicle_no).trim()) miss.push('Vehicle no.');
+    if(!String(dForm.batch_no).trim()) miss.push('Batch no.');
+    if(miss.length) return alert('Required: '+miss.join(', ')+'.');
+    if(!(Number(dForm.qty_bags)>0)) return alert('Bags dispatched must be above 0.');
     const prod=productForScheme(dForm.scheme);
     if(!prod) return alert(`No finished product found matching scheme "${dForm.scheme}" — check Product Master.`);
     if(dForm.work_order_id){
       const selWo=workOrders.find(x=>String(x.id)===String(dForm.work_order_id));
       if(selWo&&selWo.scheme!==dForm.scheme) return alert('The selected work order belongs to scheme '+selWo.scheme+', not '+dForm.scheme+'. Choose the matching work order or scheme.');
       if(selWo&&woComplete(selWo)) return alert('Work order '+selWo.work_order_no+' is already complete. Choose another work order.');
+      if(selWo&&depotPending(selWo,dForm.depot_name)<=0) return alert('Depot '+dForm.depot_name+' has no pending quantity left in work order '+selWo.work_order_no+'. Choose another depot.');
+      if(selWo){
+        const pk=Number(dForm.qty_bags)*(Number(prod.packets_per_bag)||1), left=depotPending(selWo,dForm.depot_name);
+        if(pk>left&&!confirm(`You are dispatching ${fmt(pk)} packets, but ${dForm.depot_name} has only ${fmt(left)} packets pending in work order ${selWo.work_order_no}.\n\nContinue anyway?`)) return;
+      }
     }
     if(!(await stockGuard(prod,dForm.qty_bags))) return;
 if(!(await sdGuardDispatch(dForm.date,prod,dForm.qty_bags))) return;
@@ -3802,7 +3831,7 @@ if(!(await sdGuardDispatch(dForm.date,prod,dForm.qty_bags))) return;
     const {data:s}=await sb.from('current_stock').select('*').eq('product_id',prod.id).maybeSingle();
     if(s) await sb.from('current_stock').update({qty_bags:Number(s.qty_bags)-Number(dForm.qty_bags),updated_at:new Date().toISOString()}).eq('id',s.id);
         await prodResyncFrom(dForm.date,prod.id);
-    if(dForm.work_order_id){ const wk=String(dForm.work_order_id); setWoSent(p=>({...p,sent:{...p.sent,[wk]:(p.sent[wk]||0)+Number(dForm.qty_bags)}})); }
+    if(dForm.work_order_id){ const wk=String(dForm.work_order_id), kd=wk+'|'+dForm.depot_name; setWoSent(p=>({...p,sent:{...p.sent,[wk]:(p.sent[wk]||0)+Number(dForm.qty_bags)},sentD:{...p.sentD,[kd]:(p.sentD[kd]||0)+Number(dForm.qty_bags)}})); }
     setDispatches(p=>[data,...p]); setDForm(blankD); setShowDF(false); setSaving(false);
     logActivity('Dispatch','create',`Invoice ${dForm.invoice_no} — ${dForm.qty_bags} bags to ${dForm.depot_name}`);
   };
@@ -3813,7 +3842,7 @@ if(!(await sdGuardDispatch(dForm.date,prod,dForm.qty_bags))) return;
     const {data:s}=await sb.from('current_stock').select('*').eq('product_id',d.product_id).maybeSingle();
     if(s) await sb.from('current_stock').update({qty_bags:Number(s.qty_bags)+Number(d.qty_bags),updated_at:new Date().toISOString()}).eq('id',s.id);
         await prodResyncFrom(d.date,d.product_id);
-    if(d.work_order_id){ const wk=String(d.work_order_id); setWoSent(p=>({...p,sent:{...p.sent,[wk]:Math.max(0,(p.sent[wk]||0)-Number(d.qty_bags))}})); }
+    if(d.work_order_id){ const wk=String(d.work_order_id), kd=wk+'|'+d.depot_name; setWoSent(p=>({...p,sent:{...p.sent,[wk]:Math.max(0,(p.sent[wk]||0)-Number(d.qty_bags))},sentD:{...p.sentD,[kd]:Math.max(0,(p.sentD[kd]||0)-Number(d.qty_bags))}})); }
     setDispatches(p=>p.filter(x=>x.id!==d.id));
     logActivity('Dispatch','delete',`Invoice ${d.invoice_no} deleted`);
   };
@@ -3844,11 +3873,11 @@ if(!(await sdGuardDispatch(dForm.date,prod,dForm.qty_bags))) return;
     {showDF&&(
       <FormCard title="Log Supplyco dispatch" col="var(--green)" onSave={saveDispatch} onCancel={()=>setShowDF(false)} saving={saving}>
         <div className="form-grid">
-          <Field label="Date"><input type="date" className="form-input" value={dForm.date} max={today} onChange={e=>df('date',e.target.value)}/></Field>
-          <Field label="Scheme"><select className="form-input" value={dForm.scheme} onChange={e=>{ const v=e.target.value; const w=workOrders.find(x=>String(x.id)===String(dForm.work_order_id)); setDForm(p=>({...p,scheme:v,work_order_id:(w&&v&&w.scheme!==v)?'':p.work_order_id})); }}><option value="">-- Select --</option>{schemeOptions.map(s=><option key={s}>{s}</option>)}</select></Field>
+          <Field label="Date ★"><input type="date" className="form-input" value={dForm.date} max={today} onChange={e=>df('date',e.target.value)}/></Field>
+          <Field label="Scheme ★"><select className="form-input" value={dForm.scheme} onChange={e=>{ const v=e.target.value; const w=workOrders.find(x=>String(x.id)===String(dForm.work_order_id)); const keepWo=!(w&&v&&w.scheme!==v); setDForm(p=>{ const wid=keepWo?p.work_order_id:''; const dn=p.depot_name; const ok=!dn||wid||!v||workOrders.some(x=>x.scheme===v&&!woComplete(x)&&depotPending(x,dn)>0); return {...p,scheme:v,work_order_id:wid,depot_name:ok?dn:''}; }); }}><option value="">-- Select --</option>{schemeOptions.map(s=><option key={s}>{s}</option>)}</select></Field>
           <Field label="Invoice no. ★"><input className="form-input" value={dForm.invoice_no} onChange={e=>df('invoice_no',e.target.value)}/></Field>
           <Field label="Delivery order no."><input className="form-input" value={dForm.delivery_order_no} onChange={e=>df('delivery_order_no',e.target.value)}/></Field>
-          <Field label="Work order">
+          <Field label="Work order ★">
             <select className="form-input" value={dForm.work_order_id} onChange={e=>{ const id=e.target.value; const w=workOrders.find(x=>String(x.id)===String(id)); setDForm(p=>({...p,work_order_id:id,scheme:w?w.scheme:p.scheme})); }}>
               <option value="">-- Select --</option>
               {woChoices.map(w=><option key={w.id} value={w.id}>{w.work_order_no} · {w.scheme} · {fmt(woPending(w))} pkts pending</option>)}
@@ -3861,13 +3890,13 @@ if(!(await sdGuardDispatch(dForm.date,prod,dForm.qty_bags))) return;
   if(dep?.district) df('district',dep.district);
 }}>
     <option value="">-- Select depot --</option>
-    {depots.map(d=><option key={d.id} value={d.name}>{d.name}</option>)}
+    {depotChoices.map(d=>{ const w=workOrders.find(x=>String(x.id)===String(dForm.work_order_id)); return <option key={d.id} value={d.name}>{d.name}{w?` · ${fmt(depotPending(w,d.name))} pkts pending`:''}</option>; })}
   </select>
 </Field>
           <Field label="District"><input className="form-input" value={dForm.district} onChange={e=>df('district',e.target.value)} placeholder="Auto-fills from depot, editable"/></Field>
           <Field label="Bags dispatched ★"><input type="number" className="form-input" style={{fontWeight:600}} value={dForm.qty_bags} onChange={e=>df('qty_bags',e.target.value)}/></Field>
-          <Field label="Vehicle no."><input className="form-input" value={dForm.vehicle_no} onChange={e=>df('vehicle_no',e.target.value)}/></Field>
-          <Field label="Batch no."><input className="form-input" value={dForm.batch_no} onChange={e=>df('batch_no',e.target.value)}/></Field>
+          <Field label="Vehicle no. ★"><input className="form-input" value={dForm.vehicle_no} onChange={e=>df('vehicle_no',e.target.value.toUpperCase())}/></Field>
+          <Field label="Batch no. ★"><input className="form-input" value={dForm.batch_no} onChange={e=>df('batch_no',e.target.value.toUpperCase())}/></Field>
         </div>
         {dForm.scheme&&<div style={{marginTop:10,fontSize:12,color:'var(--muted)'}}>Will dispatch from: <strong>{productForScheme(dForm.scheme)?.product_name||'no matching product found'}</strong></div>}
       </FormCard>
