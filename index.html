@@ -3384,17 +3384,34 @@ function FciInwards(){
   const periodLabel=`${MONTH_NAMES[month-1]} ${year}`;
   const blank={date:today,lifting_order_id:'',received_kg:'',vehicle_no:'',supplier_id:'',notes:''};
 const [form,setForm]=useState(()=>({...blank, supplier_id: localStorage.getItem('lastFciSupplierId')||''}));
+  // ── smart filter + finder state ──
+  const FLT0={q:'',scheme:'All',orderId:'',supplier:'',minMT:'',maxMT:'',from:'',to:'',flag:'All',sort:'new'};
+  const [flt,setFlt]=useState(FLT0);
+  const [allTime,setAllTime]=useState(false);
+  const [showAdv,setShowAdv]=useState(true);
+  const [showOrders,setShowOrders]=useState(true);
+  const [fnd,setFnd]=useState(null);
+  const [hl,setHl]=useState(null);
+  const [showN,setShowN]=useState(100);
+  const ff=(k,v)=>{ setFlt(p=>({...p,[k]:v})); setShowN(100); };
   const f=(k,v)=>setForm(p=>({...p,[k]:v}));
 
   const load=useCallback(async()=>{
     setLoading(true);
-    const [{data:r},{data:lo},{data:sup}]=await Promise.all([
-      sb.from('fci_inwards').select('*, material:material_id(*), lifting_order:lifting_order_id(*), supplier:supplier_id(*)').gte('date',periodStart).lte('date',periodEnd).order('date',{ascending:false}),
-      sb.from('lifting_orders').select('*, material:material_id(*)').order('order_date',{ascending:false}),
-      sb.from('suppliers').select('*').order('name'),
-    ]);
-    setReceipts(r||[]); setLiftingOrders(lo||[]); setSuppliers(sup||[]); setLoading(false);
-  },[periodStart,periodEnd]);
+    try{
+      const rows=await fetchAllRows((a,b)=>{
+        let q=sb.from('fci_inwards').select('*, material:material_id(*), lifting_order:lifting_order_id(*), supplier:supplier_id(*)');
+        if(!allTime) q=q.gte('date',periodStart).lte('date',periodEnd);
+        return q.order('date',{ascending:false}).order('id').range(a,b);
+      });
+      const [{data:lo},{data:sup}]=await Promise.all([
+        sb.from('lifting_orders').select('*, material:material_id(*)').order('order_date',{ascending:false}),
+        sb.from('suppliers').select('*').order('name'),
+      ]);
+      setReceipts(rows); setLiftingOrders(lo||[]); setSuppliers(sup||[]);
+    }catch(e){ alert('Could not load FCI receipts: '+(e.message||e)); }
+    setLoading(false);
+  },[periodStart,periodEnd,allTime]);
   useEffect(()=>{load();},[load]);
 
   const ordersWithBalance=liftingOrders.filter(o=>Number(o.allotted_kg)-Number(o.lifted_kg)>0);
@@ -3469,13 +3486,112 @@ const [form,setForm]=useState(()=>({...blank, supplier_id: localStorage.getItem(
 
   if(loading) return <Loading/>;
   const total=receipts.reduce((s,r)=>s+Number(r.received_kg),0);
+    // ═══════════ SMART FILTER ENGINE ═══════════
+  const ordKey=(s)=>String(s||'').toUpperCase().replace(/^\s*NO(\.\s*|\s+)/,'').replace(/\s+/g,'');
+  const SC={NPS:'var(--blue)',PHH:'var(--purple)',AAY:'var(--green)'};
+  const balOf=(o)=>Number(o.allotted_kg)-Number(o.lifted_kg);
+  const vehKey=(v)=>String(v||'').replace(/[\s-]/g,'').toUpperCase();
+  const dupKey=(r)=>r.date+'|'+vehKey(r.vehicle_no)+'|'+Math.round(Number(r.received_kg)||0);
+  const dupCount={};
+  receipts.forEach(r=>{ if(vehKey(r.vehicle_no)){ const k=dupKey(r); dupCount[k]=(dupCount[k]||0)+1; } });
+  const flagsOf=(r)=>{
+    const o=[];
+    if(vehKey(r.vehicle_no)&&dupCount[dupKey(r)]>1) o.push('dup');
+    if(r.lifting_order&&r.scheme!==r.lifting_order.scheme) o.push('mismatch');
+    if(!vehKey(r.vehicle_no)) o.push('novehicle');
+    return o;
+  };
+  const hayOf=(r)=>[r.vehicle_no,r.lifting_order?.order_no,r.scheme,r.material?.product_name,r.supplier?.name,r.notes,r.date,(Number(r.received_kg)/1000).toFixed(3),String(Number(r.received_kg))].join(' ').toLowerCase();
+  const qTokens=flt.q.toLowerCase().split(/\s+/).filter(Boolean);
+  const minKg=flt.minMT===''?null:Number(flt.minMT)*1000;
+  const maxKg=flt.maxMT===''?null:Number(flt.maxMT)*1000;
+  const shown=receipts.filter(r=>{
+    if(flt.scheme!=='All'&&r.scheme!==flt.scheme) return false;
+    if(flt.orderId&&String(r.lifting_order_id)!==flt.orderId) return false;
+    if(flt.supplier&&String(r.supplier_id)!==flt.supplier) return false;
+    const kg=Number(r.received_kg)||0;
+    if(minKg!==null&&kg<minKg) return false;
+    if(maxKg!==null&&kg>maxKg) return false;
+    if(flt.from&&r.date<flt.from) return false;
+    if(flt.to&&r.date>flt.to) return false;
+    if(flt.flag!=='All'){
+      const fl=flagsOf(r);
+      if(flt.flag==='any'&&fl.length===0) return false;
+      if(flt.flag!=='any'&&!fl.includes(flt.flag)) return false;
+    }
+    if(qTokens.length){
+      const h=hayOf(r), hc=h.replace(/[\s-]/g,'');
+      if(!qTokens.every(t=>h.includes(t)||hc.includes(t.replace(/[\s-]/g,'')))) return false;
+    }
+    return true;
+  });
+  const sorters={
+    new:(a,b)=>b.date.localeCompare(a.date)||String(b.created_at||'').localeCompare(String(a.created_at||'')),
+    old:(a,b)=>a.date.localeCompare(b.date)||String(a.created_at||'').localeCompare(String(b.created_at||'')),
+    heavy:(a,b)=>Number(b.received_kg)-Number(a.received_kg),
+    light:(a,b)=>Number(a.received_kg)-Number(b.received_kg),
+    veh:(a,b)=>String(a.vehicle_no||'').localeCompare(String(b.vehicle_no||''))
+  };
+  const rows=[...shown].sort(sorters[flt.sort]||sorters.new);
+  const shownKg=shown.reduce((s,r)=>s+(Number(r.received_kg)||0),0);
+  const schemeNames=Array.from(new Set([...receipts.map(r=>r.scheme),...liftingOrders.map(o=>o.scheme)].filter(Boolean))).sort();
+  const schemeAll={}; receipts.forEach(r=>{ const o=schemeAll[r.scheme]=schemeAll[r.scheme]||{n:0,kg:0}; o.n++; o.kg+=Number(r.received_kg)||0; });
+  const schemeShown={}; shown.forEach(r=>{ const o=schemeShown[r.scheme]=schemeShown[r.scheme]||{n:0,kg:0}; o.n++; o.kg+=Number(r.received_kg)||0; });
+  const inView={}, recSum={};
+  shown.forEach(r=>{ const k=String(r.lifting_order_id); const o=inView[k]=inView[k]||{n:0,kg:0}; o.n++; o.kg+=Number(r.received_kg)||0; });
+  receipts.forEach(r=>{ const k=String(r.lifting_order_id); recSum[k]=(recSum[k]||0)+(Number(r.received_kg)||0); });
+  const orderRows=liftingOrders.filter(o=>recSum[String(o.id)]>0||Math.abs(balOf(o))>150)
+    .sort((a,b)=>ordKey(b.order_no).localeCompare(ordKey(a.order_no))||String(a.scheme).localeCompare(String(b.scheme)));
+  const grpNo={}; liftingOrders.forEach(o=>{ const k=ordKey(o.order_no); (grpNo[k]=grpNo[k]||[]).push(o); });
+  const sameNoGroups=Object.values(grpNo).filter(g=>g.length>1);
+  const activeN=[flt.q.trim(),flt.scheme!=='All',flt.orderId,flt.supplier,flt.minMT!=='',flt.maxMT!=='',flt.from,flt.to,flt.flag!=='All'].filter(Boolean).length;
+  const clearAll=()=>{ setFlt(FLT0); setHl(null); setShowN(100); };
+
+  const exportCsv=()=>downloadCSV(`fci_inwards_${allTime?'all_months':periodStart.slice(0,7)}_filtered.csv`,
+    ['Date','Order no.','Scheme','Material','Received (kg)','Received (MT)','Vehicle','Supplier','Flags','Notes'],
+    rows.map(r=>[r.date,r.lifting_order?.order_no||'',r.scheme,r.material?.product_name||'',Number(r.received_kg),(Number(r.received_kg)/1000).toFixed(3),r.vehicle_no||'',r.supplier?.name||'',flagsOf(r).join(' | '),r.notes||'']));
+
+  const showLoad=(r)=>{
+    setFlt({...FLT0,q:r.vehicle_no||'',from:r.date,to:r.date});
+    setHl(r.id); setShowN(100);
+    if(!allTime) setAllTime(true);
+    setTimeout(()=>{ const el=document.getElementById('fci-table'); if(el) el.scrollIntoView({behavior:'smooth',block:'start'}); },900);
+  };
+
+  const runFinder=async()=>{
+    setFnd({busy:true});
+    try{
+      const TOL=150; // kg
+      const over=liftingOrders.filter(o=>balOf(o)<-TOL);
+      const under=liftingOrders.filter(o=>balOf(o)>TOL);
+      if(over.length===0||under.length===0){ setFnd({busy:false,over,under,hits:[]}); return; }
+      const recs=await fetchAllRows((a,b)=>sb.from('fci_inwards').select('id,date,received_kg,vehicle_no,lifting_order_id,scheme').in('lifting_order_id',over.map(o=>o.id)).order('date',{ascending:false}).order('id').range(a,b));
+      const hits=[];
+      recs.forEach(r=>{
+        const from=over.find(o=>String(o.id)===String(r.lifting_order_id)); if(!from) return;
+        const kg=Number(r.received_kg)||0;
+        under.forEach(to=>{
+          if(String(to.id)===String(from.id)) return;
+          if(String(to.material_id)!==String(from.material_id)) return;
+          const nf=balOf(from)+kg, nt=balOf(to)-kg;
+          const resid=Math.abs(nf)+Math.abs(nt), now=Math.abs(balOf(from))+Math.abs(balOf(to));
+          if(resid<=Math.max(500,now*0.10)) hits.push({r,from,to,kg,nf,nt,resid,same:ordKey(from.order_no)===ordKey(to.order_no)});
+        });
+      });
+      hits.sort((a,b)=>(a.resid-(a.same?300:0))-(b.resid-(b.same?300:0)));
+      setFnd({busy:false,over,under,hits:hits.slice(0,15)});
+    }catch(e){ setFnd({busy:false,over:[],under:[],hits:[],err:e.message||String(e)}); }
+  };
 
   return(<div className="page">
     <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-end',marginBottom:24,flexWrap:'wrap',gap:12}}>
       <div className="page-header" style={{marginBottom:0}}>
         <div className="page-label">Raw Materials</div>
-        <div className="page-title">FCI Inwards — {periodLabel}: {fmtMT(total)}</div>
-        <MonthYearPicker month={month} year={year} setMonth={setMonth} setYear={setYear}/>
+        <div className="page-title">FCI Inwards — {allTime?'All months':periodLabel}: {fmtMT(total)}</div>
+        <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}}>
+          {!allTime&&<MonthYearPicker month={month} year={year} setMonth={setMonth} setYear={setYear}/>}
+          <button className={`btn btn-sm ${allTime?'btn-amber':'btn-ghost'}`} style={{marginTop:10}} onClick={()=>setAllTime(v=>!v)}>{allTime?'✓ Searching all months (click to go back)':'🔍 Search all months'}</button>
+        </div>
       </div>
       {ax('fci-inwards','log')&&<button className="btn btn-amber" onClick={()=>setShowForm(v=>!v)}>+ Log receipt</button>}
     </div>
@@ -3487,7 +3603,7 @@ const [form,setForm]=useState(()=>({...blank, supplier_id: localStorage.getItem(
           <Field label="Lifting order">
             <select className="form-input" value={form.lifting_order_id} onChange={e=>f('lifting_order_id',e.target.value)}>
               <option value="">-- Select lifting order --</option>
-              {ordersWithBalance.map(o=><option key={o.id} value={o.id}>{o.order_no} · {o.material?.product_name} · Balance: {fmtMT(Number(o.allotted_kg)-Number(o.lifted_kg))}</option>)}
+              {ordersWithBalance.map(o=><option key={o.id} value={o.id}>{o.order_no} · {o.scheme} · {o.material?.product_name} · Balance: {fmtMT(Number(o.allotted_kg)-Number(o.lifted_kg))}</option>)}
             </select>
           </Field>
           <Field label="Scheme">
@@ -3519,22 +3635,180 @@ const [form,setForm]=useState(()=>({...blank, supplier_id: localStorage.getItem(
       </FormCard>
     )}
 
+    <div id="fci-table">
+
+    {/* ═════════ MISPLACED-LOAD FINDER ═════════ */}
+    <div className="card" style={{marginBottom:14,borderLeft:'3px solid var(--purple)'}}>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap'}}>
+        <div>
+          <div className="section-label" style={{marginBottom:2}}>🧠 Misplaced-load finder</div>
+          <div className="dim" style={{fontSize:12,maxWidth:660}}>Finds lifting orders that have received MORE than allotted and others that still have a balance. Then it tries every load and shows the ones that, if moved, make both balances come out right.</div>
+        </div>
+        <button className="btn btn-amber" onClick={runFinder} disabled={!!(fnd&&fnd.busy)}>{fnd&&fnd.busy?'Analysing…':'🔎 Find misplaced loads'}</button>
+      </div>
+      {fnd&&!fnd.busy&&(<div style={{marginTop:12}}>
+        {fnd.err&&<Alert type="red" icon="⚠" title="Could not analyse" sub={fnd.err}/>}
+        {!fnd.err&&fnd.over.length===0&&<Alert type="green" icon="✓" title="No lifting order has received more than its allotted quantity." sub="Nothing looks misplaced by quantity."/>}
+        {!fnd.err&&fnd.over.length>0&&(<div style={{fontSize:13,marginBottom:10,lineHeight:1.7}}>
+          <div><strong style={{color:'var(--red)'}}>Over-lifted:</strong> {fnd.over.map(o=>`${o.order_no} (${o.scheme}) by ${fmtMT(-balOf(o))}`).join('  ·  ')}</div>
+          <div><strong style={{color:'var(--amber)'}}>Still to lift:</strong> {fnd.under.length?fnd.under.map(o=>`${o.order_no} (${o.scheme}) ${fmtMT(balOf(o))}`).join('  ·  '):'none'}</div>
+        </div>)}
+        {!fnd.err&&fnd.over.length>0&&fnd.hits.length===0&&<Alert type="amber" icon="ℹ" title="No single load fits both balances." sub="The difference may come from several loads, a typing error in a weight, or a legitimate over-supply. Use the filters below to inspect the over-lifted order's loads."/>}
+        {fnd.hits.length>0&&(<>
+          <TableWrap><table>
+            <thead><tr><th>#</th><th>Load</th><th>Now sitting in</th><th>Probably belongs in</th><th>Balances after moving</th><th>Confidence</th><th></th></tr></thead>
+            <tbody>
+              {fnd.hits.map((h,i)=>{
+                const c=h.resid<300?['Very likely','var(--green)']:h.resid<1000?['Possible','var(--amber)']:['Weak','var(--muted)'];
+                const bd=(s)=>({background:`color-mix(in srgb, ${SC[s]||'var(--muted)'} 18%, transparent)`,color:SC[s]||'var(--muted)'});
+                return(<tr key={h.r.id+'-'+h.to.id}>
+                  <td className="dim">{i+1}</td>
+                  <td><strong className="mono" style={{color:'var(--green)'}}>{fmtMT(h.kg)}</strong><div className="dim" style={{fontSize:11}}>{h.r.date} · {h.r.vehicle_no||'no vehicle'}</div></td>
+                  <td><span className="badge" style={bd(h.from.scheme)}>{h.from.scheme}</span> <span className="mono" style={{fontSize:12}}>{h.from.order_no}</span><div style={{fontSize:11,color:'var(--red)'}}>balance {fmtMT(balOf(h.from))}</div></td>
+                  <td><span className="badge" style={bd(h.to.scheme)}>{h.to.scheme}</span> <span className="mono" style={{fontSize:12}}>{h.to.order_no}</span><div style={{fontSize:11,color:'var(--amber)'}}>balance {fmtMT(balOf(h.to))}</div>{h.same&&<div style={{fontSize:11,color:'var(--blue)'}}>★ same order number</div>}{h.from.scheme===h.to.scheme&&<div style={{fontSize:11,color:'var(--muted)'}}>same scheme, different order</div>}</td>
+                  <td className="mono" style={{fontSize:12}}>{h.from.scheme} {fmtMT(h.nf)}<br/>{h.to.scheme} {fmtMT(h.nt)}</td>
+                  <td><strong style={{color:c[1]}}>{c[0]}</strong><div className="dim" style={{fontSize:11}}>leftover {fmtMT(h.resid)}</div></td>
+                  <td><button className="btn btn-blue btn-sm" onClick={()=>showLoad(h.r)}>Show this load</button></td>
+                </tr>);
+              })}
+            </tbody>
+          </table></TableWrap>
+          <div className="dim" style={{fontSize:12,marginTop:8}}>To correct a load: check the vehicle and weight against the paper slip, delete it here (stock and order balance are reversed automatically), then log it again with the right scheme.</div>
+        </>)}
+      </div>)}
+    </div>
+
+    {/* ═════════ SMART FILTER PANEL ═════════ */}
+    <div className="card" style={{marginBottom:14,borderLeft:'3px solid var(--blue)'}}>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap',marginBottom:10}}>
+        <div className="section-label" style={{marginBottom:0}}>Smart filters</div>
+        <div style={{display:'flex',gap:6,flexWrap:'wrap'}}>
+          <button className="btn btn-ghost btn-sm" onClick={()=>setShowAdv(v=>!v)}>{showAdv?'Hide advanced ▴':'Advanced ▾'}</button>
+          {activeN>0&&<button className="btn btn-red btn-sm" onClick={clearAll}>Clear all ({activeN})</button>}
+        </div>
+      </div>
+      <input style={{width:'100%'}} placeholder="🔍 Type anything: vehicle (KL13P8901), weight (10.087), order no., supplier, date, notes… several words work together" value={flt.q} onChange={e=>ff('q',e.target.value)}/>
+      <div style={{display:'flex',gap:6,flexWrap:'wrap',marginTop:10,alignItems:'center'}}>
+        <span className="dim" style={{fontSize:12}}>Scheme:</span>
+        {['All',...schemeNames].map(s=>{
+          const o=s==='All'?{n:receipts.length,kg:total}:(schemeAll[s]||{n:0,kg:0});
+          return <button key={s} className={`btn btn-sm ${flt.scheme===s?'btn-amber':'btn-ghost'}`} onClick={()=>ff('scheme',s)}>{s} · {o.n} · {fmtMT(o.kg)}</button>;
+        })}
+      </div>
+      {showAdv&&(<div className="form-grid" style={{marginTop:12}}>
+        <Field label="Lifting order">
+          <select className="form-input" value={flt.orderId} onChange={e=>ff('orderId',e.target.value)}>
+            <option value="">All orders</option>
+            {liftingOrders.map(o=><option key={o.id} value={String(o.id)}>{o.order_no} · {o.scheme} · bal {fmtMT(balOf(o))}</option>)}
+          </select>
+        </Field>
+        <Field label="Supplier">
+          <select className="form-input" value={flt.supplier} onChange={e=>ff('supplier',e.target.value)}>
+            <option value="">All suppliers</option>
+            {suppliers.map(s=><option key={s.id} value={String(s.id)}>{s.name}</option>)}
+          </select>
+        </Field>
+        <Field label="Weight from (MT)"><input type="number" step="any" className="form-input" value={flt.minMT} onChange={e=>ff('minMT',e.target.value)} placeholder="e.g. 10.03"/></Field>
+        <Field label="Weight to (MT)"><input type="number" step="any" className="form-input" value={flt.maxMT} onChange={e=>ff('maxMT',e.target.value)} placeholder="e.g. 10.13"/></Field>
+        <Field label="Date from"><input type="date" className="form-input" value={flt.from} onChange={e=>ff('from',e.target.value)}/></Field>
+        <Field label="Date to"><input type="date" className="form-input" value={flt.to} onChange={e=>ff('to',e.target.value)}/></Field>
+        <Field label="Show only">
+          <select className="form-input" value={flt.flag} onChange={e=>ff('flag',e.target.value)}>
+            <option value="All">Everything</option>
+            <option value="any">Anything with a warning</option>
+            <option value="dup">Possible duplicates</option>
+            <option value="mismatch">Scheme mismatch</option>
+            <option value="novehicle">No vehicle number</option>
+          </select>
+        </Field>
+        <Field label="Sort by">
+          <select className="form-input" value={flt.sort} onChange={e=>ff('sort',e.target.value)}>
+            <option value="new">Newest first</option>
+            <option value="old">Oldest first</option>
+            <option value="heavy">Heaviest first</option>
+            <option value="light">Lightest first</option>
+            <option value="veh">Vehicle number A–Z</option>
+          </select>
+        </Field>
+      </div>)}
+    </div>
+
+    {/* ═════════ ORDERS AT A GLANCE ═════════ */}
+    <div className="card" style={{marginBottom:14}}>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap',marginBottom:8}}>
+        <div className="section-label" style={{marginBottom:0}}>Lifting orders at a glance — click a row to see only its loads</div>
+        <button className="btn btn-ghost btn-sm" onClick={()=>setShowOrders(v=>!v)}>{showOrders?'Hide ▴':'Show ▾'}</button>
+      </div>
+      {sameNoGroups.length>0&&<Alert type="amber" icon="⚠" title={`${sameNoGroups.length} order number${sameNoGroups.length===1?' is':'s are'} shared by several lifting orders (one per scheme)`} sub={`For example ${sameNoGroups[0].map(o=>o.scheme).join(' / ')} all use "${sameNoGroups[0][0].order_no}". Always check the scheme before saving a load.`}/>}
+      {showOrders&&(<TableWrap><table>
+        <thead><tr><th>Order no.</th><th>Scheme</th><th>Allotted</th><th>Lifted</th><th>Balance</th><th>Loads in view</th><th>Check</th></tr></thead>
+        <tbody>
+          {orderRows.length===0&&<tr><td colSpan={7}><Empty msg="No lifting orders to show."/></td></tr>}
+          {orderRows.map(o=>{
+            const b=balOf(o), iv=inView[String(o.id)]||{n:0,kg:0};
+            const over=b<-150, open=b>150, rs=recSum[String(o.id)]||0;
+            const drift=allTime&&Math.abs(rs-Number(o.lifted_kg))>1;
+            const sc=SC[o.scheme]||'var(--muted)';
+            return(<tr key={o.id} style={{cursor:'pointer',background:flt.orderId===String(o.id)?'color-mix(in srgb, var(--blue) 10%, transparent)':undefined}} onClick={()=>ff('orderId',flt.orderId===String(o.id)?'':String(o.id))}>
+              <td><strong className="mono" style={{fontSize:12}}>{o.order_no}</strong></td>
+              <td><span className="badge" style={{background:`color-mix(in srgb, ${sc} 18%, transparent)`,color:sc}}>{o.scheme}</span></td>
+              <td className="mono">{fmtMT(o.allotted_kg)}</td>
+              <td className="mono" style={{color:'var(--green)'}}>{fmtMT(o.lifted_kg)}</td>
+              <td className="mono" style={{fontWeight:700,color:over?'var(--red)':open?'var(--amber)':'var(--green)'}}>{fmtMT(b)}</td>
+              <td className="mono">{iv.n} · {fmtMT(iv.kg)}</td>
+              <td style={{fontSize:12,whiteSpace:'normal'}}>
+                {over?<span style={{color:'var(--red)',fontWeight:600}}>Over by {fmtMT(-b)} — a load may be logged here by mistake</span>
+                  :open?<span style={{color:'var(--amber)'}}>{fmtMT(b)} still to lift</span>
+                  :<span style={{color:'var(--green)'}}>Matched ✓</span>}
+                {drift&&<div style={{color:'var(--red)'}}>Receipts add up to {fmtMT(rs)} but the order says {fmtMT(o.lifted_kg)}</div>}
+              </td>
+            </tr>);
+          })}
+        </tbody>
+      </table></TableWrap>)}
+      {!allTime&&<div className="dim" style={{fontSize:11,marginTop:6}}>Only the selected month is loaded. Press “Search all months” (top of the page) to check every load against each order's total.</div>}
+    </div>
+
+    {/* ═════════ RESULTS ═════════ */}
+    <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:8,marginBottom:10}}>
+      <div style={{fontSize:13}}>
+        Showing <strong>{shown.length}</strong> of {receipts.length} loads · <strong>{fmtMT(shownKg)}</strong>
+        {Object.keys(schemeShown).sort().map(s=>(<span key={s} className="badge" style={{marginLeft:6,background:`color-mix(in srgb, ${SC[s]||'var(--muted)'} 18%, transparent)`,color:SC[s]||'var(--muted)'}}>{s}: {schemeShown[s].n} · {fmtMT(schemeShown[s].kg)}</span>))}
+      </div>
+      <button className="btn btn-ghost btn-sm" onClick={exportCsv} disabled={rows.length===0}>⬇ Download CSV</button>
+    </div>
+
     <TableWrap><table>
-      <thead><tr><th>Date</th><th>Order</th><th>Material</th><th>Scheme</th><th>Received</th><th>Vehicle</th><th>Supplier</th><th></th></tr></thead>
+      <thead><tr><th>Date</th><th>Order</th><th>Material</th><th>Scheme</th><th>Received</th><th>Vehicle</th><th>Supplier</th><th>Flags</th><th></th></tr></thead>
       <tbody>
-        {receipts.length===0&&<tr><td colSpan={8}><Empty/></td></tr>}
-        {receipts.map(r=>(<tr key={r.id}>
-          <td className="mono dim">{r.date}</td>
-          <td><strong style={{color:'var(--amber)',fontFamily:'var(--mono)'}}>{r.lifting_order?.order_no||'—'}</strong></td>
-          <td>{r.material?.product_name||'—'}</td>
-          <td><span className="badge badge-blue">{r.scheme}</span></td>
-          <td><strong style={{color:'var(--green)',fontFamily:'var(--mono)'}}>{fmtMT(r.received_kg)}</strong></td>
-          <td className="dim">{r.vehicle_no||'—'}</td>
-          <td className="dim">{r.supplier?.name||'—'}</td>
-          <td>{ax('fci-inwards','delete')&&<button className="btn btn-red btn-sm" onClick={()=>del(r)}>✕</button>}</td>
-        </tr>))}
+        {rows.length===0&&<tr><td colSpan={9}><Empty msg="No loads match these filters."/></td></tr>}
+        {rows.slice(0,showN).map(r=>{
+          const fl=flagsOf(r), sc=SC[r.scheme]||'var(--muted)';
+          return(<tr key={r.id} style={hl===r.id?{background:'color-mix(in srgb, var(--amber) 22%, transparent)'}:undefined}>
+            <td className="mono dim">{r.date}</td>
+            <td><strong title="Click to show only this order" onClick={()=>ff('orderId',String(r.lifting_order_id))} style={{color:'var(--amber)',fontFamily:'var(--mono)',cursor:'pointer'}}>{r.lifting_order?.order_no||'—'}</strong></td>
+            <td>{r.material?.product_name||'—'}</td>
+            <td><span className="badge" style={{background:`color-mix(in srgb, ${sc} 18%, transparent)`,color:sc}}>{r.scheme}</span></td>
+            <td><strong style={{color:'var(--green)',fontFamily:'var(--mono)'}}>{fmtMT(r.received_kg)}</strong></td>
+            <td className="dim">{r.vehicle_no||'—'}</td>
+            <td className="dim">{r.supplier?.name||'—'}</td>
+            <td style={{whiteSpace:'normal'}}>
+              {fl.includes('dup')&&<span className="badge badge-amber">Duplicate?</span>}{' '}
+              {fl.includes('mismatch')&&<span className="badge badge-red">Scheme mismatch</span>}{' '}
+              {fl.includes('novehicle')&&<span className="badge badge-muted">No vehicle</span>}
+            </td>
+            <td>{ax('fci-inwards','delete')&&<button className="btn btn-red btn-sm" onClick={()=>del(r)}>✕</button>}</td>
+          </tr>);
+        })}
       </tbody>
+      {rows.length>0&&<tfoot><tr style={{borderTop:'2px solid var(--border2)',fontWeight:700}}>
+        <td colSpan={4}>{rows.length} load{rows.length===1?'':'s'} in view</td>
+        <td className="mono">{fmtMT(shownKg)}</td>
+        <td colSpan={4}></td>
+      </tr></tfoot>}
     </table></TableWrap>
+    {rows.length>showN&&<div style={{textAlign:'center',marginTop:12}}><button className="btn btn-ghost btn-sm" onClick={()=>setShowN(n=>n+100)}>Show more ({rows.length-showN} left)</button></div>}
+    </div>
   </div>);
 }
 
