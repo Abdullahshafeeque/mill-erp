@@ -3455,14 +3455,16 @@ const [form,setForm]=useState(()=>({...blank, supplier_id: localStorage.getItem(
       if(e1) return undo('Stock could not be created: '+e1.message);
     }
 
-    const {data:lo,error:e2}=await sb.from('lifting_orders').update({lifted_kg:Number(selectedOrder.lifted_kg)+kg}).eq('id',form.lifting_order_id).select();
+    const {data:freshLo}=await sb.from('lifting_orders').select('lifted_kg').eq('id',form.lifting_order_id).maybeSingle();
+    const baseLifted=Number(freshLo?freshLo.lifted_kg:selectedOrder.lifted_kg);
+    const {data:lo,error:e2}=await sb.from('lifting_orders').update({lifted_kg:baseLifted+kg}).eq('id',form.lifting_order_id).select();
     if(e2||!lo||lo.length===0){
       if(bucket) await sb.from('raw_material_scheme_stock').update({qty_kg:Number(bucket.qty_kg)}).eq('id',bucket.id);
       return undo('The lifting order could not be updated'+(e2?': '+e2.message:' (not permitted).'));
     }
 
     setReceipts(p=>[data,...p]);
-    setLiftingOrders(p=>p.map(o=>o.id===form.lifting_order_id?{...o,lifted_kg:Number(o.lifted_kg)+Number(form.received_kg)}:o));
+    setLiftingOrders(p=>p.map(o=>o.id===form.lifting_order_id?{...o,lifted_kg:baseLifted+kg}:o));
     localStorage.setItem('lastFciSupplierId', form.supplier_id);
     setForm({...blank, supplier_id: form.supplier_id}); setShowForm(false); setSaving(false);
     logActivity('FCI Inwards','create',`${form.received_kg}kg ${selectedOrder.material?.product_name} against ${selectedOrder.order_no}`);
@@ -3484,6 +3486,7 @@ const [form,setForm]=useState(()=>({...blank, supplier_id: localStorage.getItem(
       if(lo){
         const {data:u,error:e2}=await sb.from('lifting_orders').update({lifted_kg:Math.max(0,Number(lo.lifted_kg)-Number(r.received_kg))}).eq('id',r.lifting_order_id).select();
         if(e2||!u||u.length===0) alert('Receipt deleted, but the lifting order balance could not be updated. Please tell the Director.');
+        else setLiftingOrders(p=>p.map(x=>x.id===r.lifting_order_id?{...x,lifted_kg:u[0].lifted_kg}:x));
       }
     }
     setReceipts(p=>p.filter(x=>x.id!==r.id));
