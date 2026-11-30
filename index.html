@@ -3384,6 +3384,9 @@ function FciInwards(){
   const periodLabel=`${MONTH_NAMES[month-1]} ${year}`;
   const blank={date:today,lifting_order_id:'',received_kg:'',vehicle_no:'',supplier_id:'',notes:''};
 const [form,setForm]=useState(()=>({...blank, supplier_id: localStorage.getItem('lastFciSupplierId')||''}));
+  const [liftS,setLiftS]=useState(LIFT_DEFAULTS);
+  const [showDone,setShowDone]=useState(false);
+  useEffect(()=>{ if(!showForm) setShowDone(false); },[showForm]);
   // ── smart filter + finder state ──
   const FLT0={q:'',scheme:'All',orderId:'',supplier:'',minMT:'',maxMT:'',from:'',to:'',flag:'All',sort:'new'};
   const [flt,setFlt]=useState(FLT0);
@@ -3409,16 +3412,19 @@ const [form,setForm]=useState(()=>({...blank, supplier_id: localStorage.getItem(
         sb.from('suppliers').select('*').order('name'),
       ]);
       setReceipts(rows); setLiftingOrders(lo||[]); setSuppliers(sup||[]);
+      setLiftS(await loadLiftSettings());
     }catch(e){ alert('Could not load FCI receipts: '+(e.message||e)); }
     setLoading(false);
   },[periodStart,periodEnd,allTime]);
   useEffect(()=>{load();},[load]);
 
-  const ordersWithBalance=liftingOrders.filter(o=>Number(o.allotted_kg)-Number(o.lifted_kg)>0);
+  const isDone=(o)=>liftInfo(o,liftS).complete;
+  const ordersWithBalance=liftingOrders.filter(o=>showDone||(Number(o.allotted_kg)-Number(o.lifted_kg)>0&&!isDone(o)));
   const selectedOrder=liftingOrders.find(o=>o.id===form.lifting_order_id);
 
   const save=async()=>{
     if(!form.lifting_order_id||!form.received_kg||!form.supplier_id) return alert('Lifting order, received quantity and supplier required.');
+        if(selectedOrder&&liftInfo(selectedOrder,liftS).complete&&!confirm(`${selectedOrder.order_no} (${selectedOrder.scheme}) is already COMPLETED.\n\nThis load will push it further past its allotted quantity.\n\nSave anyway?`)) return;
     setSaving(true);
     const row={
       date:form.date,
@@ -3603,7 +3609,7 @@ const [form,setForm]=useState(()=>({...blank, supplier_id: localStorage.getItem(
           <Field label="Lifting order">
             <select className="form-input" value={form.lifting_order_id} onChange={e=>f('lifting_order_id',e.target.value)}>
               <option value="">-- Select lifting order --</option>
-              {ordersWithBalance.map(o=><option key={o.id} value={o.id}>{o.order_no} · {o.scheme} · {o.material?.product_name} · Balance: {fmtMT(Number(o.allotted_kg)-Number(o.lifted_kg))}</option>)}
+              {ordersWithBalance.map(o=><option key={o.id} value={o.id}>{isDone(o)?'✓ COMPLETED · ':''}{o.order_no} · {o.scheme} · {o.material?.product_name} · Balance: {fmtMT(Number(o.allotted_kg)-Number(o.lifted_kg))}</option>)}
             </select>
           </Field>
           <Field label="Scheme">
@@ -3632,6 +3638,11 @@ const [form,setForm]=useState(()=>({...blank, supplier_id: localStorage.getItem(
           </Field>
           <Field label="Notes"><input className="form-input" value={form.notes} onChange={e=>f('notes',e.target.value)}/></Field>
         </div>
+                <label style={{display:'flex',alignItems:'center',gap:6,fontSize:11,color:'var(--dim)',marginTop:10,cursor:'pointer',width:'fit-content'}}>
+          <input type="checkbox" checked={showDone} onChange={e=>{ setShowDone(e.target.checked); f('lifting_order_id',''); }} style={{transform:'scale(0.85)'}}/>
+          include completed lifting orders
+        </label>
+        {showDone&&<div style={{fontSize:11,color:'var(--amber)',marginTop:4}}>Completed orders are now in the list. Use only to add a late or corrective load.</div>}
       </FormCard>
     )}
 
