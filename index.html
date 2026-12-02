@@ -4032,18 +4032,34 @@ function Dispatch(){
   const [woAllotments,setWoAllotments]=useState({});
   const [woSent,setWoSent]=useState({sent:{},ret:{},sentD:{},retD:{}});
   const [woTol,setWoTol]=useState(1);
+  // ── smart filter state ──
+  const FLT0={q:'',scheme:'All',woId:'',depot:'',district:'',minBags:'',maxBags:'',from:'',to:'',flag:'All',sort:'new'};
+  const [flt,setFlt]=useState(FLT0);
+  const [allTime,setAllTime]=useState(false);
+  const [showAdv,setShowAdv]=useState(true);
+  const [showOrders,setShowOrders]=useState(true);
+  const [showN,setShowN]=useState(100);
+  const ff=(k,v)=>{ setFlt(p=>({...p,[k]:v})); setShowN(100); };
   const df=(k,v)=>setDForm(p=>({...p,[k]:v}));
+
   const load=useCallback(async()=>{
     setLoading(true);
-    const [{data:d},{data:w},{data:fp},{data:wm},{data:dep},{data:woa}]=await Promise.all([
-      sb.from('supplyco_dispatches').select('*, product:product_id(*)').gte('date',periodStart).lte('date',periodEnd).order('date',{ascending:false}),
+    try{
+      const rows=await fetchAllRows((a,b)=>{
+        let q=sb.from('supplyco_dispatches').select('*, product:product_id(*)');
+        if(!allTime) q=q.gte('date',periodStart).lte('date',periodEnd);
+        return q.order('date',{ascending:false}).order('id').range(a,b);
+      });
+      setDispatches(rows);
+    }catch(e){ alert('Could not load dispatches: '+(e.message||e)); }
+    const [{data:w},{data:fp},{data:wm},{data:dep},{data:woa}]=await Promise.all([
       sb.from('work_orders').select('*').order('work_order_date',{ascending:false}),
       sb.from('product_master').select('*').eq('is_raw_material',false).eq('is_active',true).eq('available_for_supplyco_dispatch',true).order('product_name'),
       sb.from('product_master').select('*').eq('is_raw_material',true).eq('has_schemes',true).limit(1),
       sb.from('depots').select('*').order('name'),
       sb.from('work_order_allotments').select('*, depot:depot_id(*)'),
     ]);
-    setDispatches(d||[]); setWorkOrders(w||[]); setFinishedProducts(fp||[]); setWheatMaterial((wm&&wm[0])||null);
+    setWorkOrders(w||[]); setFinishedProducts(fp||[]); setWheatMaterial((wm&&wm[0])||null);
     setDepots(dep||[]); setWoAllotments(woa||[]);
     try{
       const [allD,allR,WS]=await Promise.all([
@@ -4057,7 +4073,7 @@ function Dispatch(){
       setWoSent({sent,ret,sentD,retD}); setWoTol(Number(WS.tolerance_pct)||0);
     }catch(e){ console.error('Work order balance failed:',e.message); }
     setLoading(false);
-  },[periodStart,periodEnd]);
+  },[periodStart,periodEnd,allTime]);
   useEffect(()=>{load();},[load]);
 
   const schemeOptions=(wheatMaterial?.scheme_list?wheatMaterial.scheme_list.split(',').map(s=>s.trim()):['NPS','PHH','AAY']).filter(s=>s.toLowerCase()!=='private');
@@ -4111,14 +4127,14 @@ function Dispatch(){
       }
     }
     if(!(await stockGuard(prod,dForm.qty_bags))) return;
-if(!(await sdGuardDispatch(dForm.date,prod,dForm.qty_bags))) return;
+    if(!(await sdGuardDispatch(dForm.date,prod,dForm.qty_bags))) return;
     setSaving(true);
     const row={date:dForm.date,invoice_no:dForm.invoice_no,delivery_order_no:dForm.delivery_order_no,work_order_id:dForm.work_order_id||null,scheme:dForm.scheme,product_id:prod.id,batch_no:dForm.batch_no,depot_name:dForm.depot_name,district:dForm.district,qty_bags:Number(dForm.qty_bags),vehicle_no:dForm.vehicle_no,notes:dForm.notes};
     const {data,error}=await sb.from('supplyco_dispatches').insert(row).select('*, product:product_id(*)').single();
     if(error){alert(error.message);setSaving(false);return;}
     const {data:s}=await sb.from('current_stock').select('*').eq('product_id',prod.id).maybeSingle();
     if(s) await sb.from('current_stock').update({qty_bags:Number(s.qty_bags)-Number(dForm.qty_bags),updated_at:new Date().toISOString()}).eq('id',s.id);
-        await prodResyncFrom(dForm.date,prod.id);
+    await prodResyncFrom(dForm.date,prod.id);
     if(dForm.work_order_id){ const wk=String(dForm.work_order_id), kd=wk+'|'+dForm.depot_name; setWoSent(p=>({...p,sent:{...p.sent,[wk]:(p.sent[wk]||0)+Number(dForm.qty_bags)},sentD:{...p.sentD,[kd]:(p.sentD[kd]||0)+Number(dForm.qty_bags)}})); }
     setDispatches(p=>[data,...p]); setDForm(blankD); setShowDF(false); setSaving(false);
     logActivity('Dispatch','create',`Invoice ${dForm.invoice_no} — ${dForm.qty_bags} bags to ${dForm.depot_name}`);
@@ -4129,7 +4145,7 @@ if(!(await sdGuardDispatch(dForm.date,prod,dForm.qty_bags))) return;
     await sb.from('supplyco_dispatches').delete().eq('id',d.id);
     const {data:s}=await sb.from('current_stock').select('*').eq('product_id',d.product_id).maybeSingle();
     if(s) await sb.from('current_stock').update({qty_bags:Number(s.qty_bags)+Number(d.qty_bags),updated_at:new Date().toISOString()}).eq('id',s.id);
-        await prodResyncFrom(d.date,d.product_id);
+    await prodResyncFrom(d.date,d.product_id);
     if(d.work_order_id){ const wk=String(d.work_order_id), kd=wk+'|'+d.depot_name; setWoSent(p=>({...p,sent:{...p.sent,[wk]:Math.max(0,(p.sent[wk]||0)-Number(d.qty_bags))},sentD:{...p.sentD,[kd]:Math.max(0,(p.sentD[kd]||0)-Number(d.qty_bags))}})); }
     setDispatches(p=>p.filter(x=>x.id!==d.id));
     logActivity('Dispatch','delete',`Invoice ${d.invoice_no} deleted`);
@@ -4137,21 +4153,100 @@ if(!(await sdGuardDispatch(dForm.date,prod,dForm.qty_bags))) return;
 
   if(loading) return <Loading/>;
 
-  const woBalances=workOrders.map(wo=>{
-    const prod=productForScheme(wo.scheme);
-    const pktsPerBag=prod?.packets_per_bag||1;
-    const sentBags=dispatches.filter(d=>d.work_order_id===wo.id).reduce((s,d)=>s+Number(d.qty_bags),0);
-    const sentPkts=sentBags*pktsPerBag;
-    const allots=woAllotments.filter(a=>a.work_order_id===wo.id);
-    return{...wo, sentBags, sentPkts, balance: wo.total_pkts - sentPkts, allots};
+  // ═══════════ SMART FILTER ENGINE ═══════════
+  const SC={NPS:'var(--blue)',PHH:'var(--purple)',AAY:'var(--green)'};
+  const woById=(id)=>workOrders.find(w=>String(w.id)===String(id));
+  const woNoOf=(r)=>{ const w=woById(r.work_order_id); return w?w.work_order_no:''; };
+  const invKey=(s)=>String(s||'').replace(/\s+/g,'').toUpperCase();
+  const vehKey=(v)=>String(v||'').replace(/[\s-]/g,'').toUpperCase();
+  const kgOf=(r)=>(Number(r.qty_bags)||0)*packSizeOf(r.product);
+  const dupKey=(r)=>invKey(r.invoice_no)+'|'+String(r.depot_name||'')+'|'+Number(r.qty_bags);
+  const dupCount={}, invDates={};
+  dispatches.forEach(r=>{
+    if(invKey(r.invoice_no)){
+      const k=dupKey(r); dupCount[k]=(dupCount[k]||0)+1;
+      const ik=invKey(r.invoice_no); (invDates[ik]=invDates[ik]||new Set()).add(r.date);
+    }
   });
+  const flagsOf=(r)=>{
+    const o=[];
+    if(invKey(r.invoice_no)&&dupCount[dupKey(r)]>1) o.push('dup');
+    if(invKey(r.invoice_no)&&invDates[invKey(r.invoice_no)]&&invDates[invKey(r.invoice_no)].size>1) o.push('reuse');
+    const w=woById(r.work_order_id);
+    if(w&&w.scheme!==r.scheme) o.push('mismatch');
+    if(!r.work_order_id) o.push('nowo');
+    if(!vehKey(r.vehicle_no)) o.push('novehicle');
+    return o;
+  };
+  const hayOf=(r)=>[r.invoice_no,r.delivery_order_no,r.vehicle_no,r.batch_no,r.depot_name,r.district,r.scheme,r.product?.product_name,woNoOf(r),r.notes,r.date,String(r.qty_bags)].join(' ').toLowerCase();
+  const qTokens=flt.q.toLowerCase().split(/\s+/).filter(Boolean);
+  const minB=flt.minBags===''?null:Number(flt.minBags);
+  const maxB=flt.maxBags===''?null:Number(flt.maxBags);
+  const shown=dispatches.filter(r=>{
+    if(flt.scheme!=='All'&&r.scheme!==flt.scheme) return false;
+    if(flt.woId&&String(r.work_order_id)!==flt.woId) return false;
+    if(flt.depot&&r.depot_name!==flt.depot) return false;
+    if(flt.district&&r.district!==flt.district) return false;
+    const b=Number(r.qty_bags)||0;
+    if(minB!==null&&b<minB) return false;
+    if(maxB!==null&&b>maxB) return false;
+    if(flt.from&&r.date<flt.from) return false;
+    if(flt.to&&r.date>flt.to) return false;
+    if(flt.flag!=='All'){
+      const fl=flagsOf(r);
+      if(flt.flag==='any'&&fl.length===0) return false;
+      if(flt.flag!=='any'&&!fl.includes(flt.flag)) return false;
+    }
+    if(qTokens.length){
+      const h=hayOf(r), hc=h.replace(/[\s-]/g,'');
+      if(!qTokens.every(t=>h.includes(t)||hc.includes(t.replace(/[\s-]/g,'')))) return false;
+    }
+    return true;
+  });
+  const sorters={
+    new:(a,b)=>b.date.localeCompare(a.date)||String(b.created_at||'').localeCompare(String(a.created_at||'')),
+    old:(a,b)=>a.date.localeCompare(b.date)||String(a.created_at||'').localeCompare(String(b.created_at||'')),
+    heavy:(a,b)=>Number(b.qty_bags)-Number(a.qty_bags),
+    light:(a,b)=>Number(a.qty_bags)-Number(b.qty_bags),
+    depot:(a,b)=>String(a.depot_name||'').localeCompare(String(b.depot_name||'')),
+    inv:(a,b)=>String(a.invoice_no||'').localeCompare(String(b.invoice_no||''),undefined,{numeric:true})
+  };
+  const rows=[...shown].sort(sorters[flt.sort]||sorters.new);
+  const totalBags=dispatches.reduce((s,r)=>s+(Number(r.qty_bags)||0),0);
+  const totalKgAll=dispatches.reduce((s,r)=>s+kgOf(r),0);
+  const shownBags=shown.reduce((s,r)=>s+(Number(r.qty_bags)||0),0);
+  const shownKg=shown.reduce((s,r)=>s+kgOf(r),0);
+  const schemeNames=Array.from(new Set([...dispatches.map(r=>r.scheme),...workOrders.map(w=>w.scheme)].filter(Boolean))).sort();
+  const schemeAll={}; dispatches.forEach(r=>{ const o=schemeAll[r.scheme]=schemeAll[r.scheme]||{n:0,bags:0}; o.n++; o.bags+=Number(r.qty_bags)||0; });
+  const schemeShown={}; shown.forEach(r=>{ const o=schemeShown[r.scheme]=schemeShown[r.scheme]||{n:0,bags:0}; o.n++; o.bags+=Number(r.qty_bags)||0; });
+  const depotNames=Array.from(new Set([...depots.map(d=>d.name),...dispatches.map(r=>r.depot_name)].filter(Boolean))).sort();
+  const districtNames=Array.from(new Set(dispatches.map(r=>r.district).filter(Boolean))).sort();
+  const inView={}, recSum={};
+  shown.forEach(r=>{ const k=String(r.work_order_id); const o=inView[k]=inView[k]||{n:0,bags:0}; o.n++; o.bags+=Number(r.qty_bags)||0; });
+  dispatches.forEach(r=>{ const k=String(r.work_order_id); recSum[k]=(recSum[k]||0)+(Number(r.qty_bags)||0); });
+  const rawBal=(wo)=>{
+    const ppb=Number(productForScheme(wo.scheme)?.packets_per_bag)||1;
+    const k=String(wo.id);
+    const net=(woSent.sent[k]||0)-(woSent.ret[k]||0);
+    return (Number(wo.total_pkts)||0)-net*ppb;
+  };
+  const orderRows=workOrders.filter(w=>recSum[String(w.id)]>0||!woComplete(w));
+  const activeN=[flt.q.trim(),flt.scheme!=='All',flt.woId,flt.depot,flt.district,flt.minBags!=='',flt.maxBags!=='',flt.from,flt.to,flt.flag!=='All'].filter(Boolean).length;
+  const clearAll=()=>{ setFlt(FLT0); setShowN(100); };
+
+  const exportCsv=()=>downloadCSV(`supplyco_dispatch_${allTime?'all_months':periodStart.slice(0,7)}_filtered.csv`,
+    ['Date','Invoice','Delivery order','Work order','Scheme','Product','Depot','District','Bags','Weight (MT)','Vehicle','Batch','Flags','Notes'],
+    rows.map(r=>[r.date,r.invoice_no||'',r.delivery_order_no||'',woNoOf(r),r.scheme||'',r.product?.product_name||'',r.depot_name||'',r.district||'',Number(r.qty_bags),(kgOf(r)/1000).toFixed(3),r.vehicle_no||'',r.batch_no||'',flagsOf(r).join(' | '),r.notes||'']));
 
   return(<div className="page">
     <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-end',marginBottom:24,flexWrap:'wrap',gap:12}}>
       <div className="page-header" style={{marginBottom:0}}>
         <div className="page-label">Supplyco Operations</div>
-        <div className="page-title">Dispatch & work orders</div>
-        <MonthYearPicker month={month} year={year} setMonth={setMonth} setYear={setYear}/>
+        <div className="page-title">Dispatch & work orders — {allTime?'All months':periodLabel}: {fmt(totalBags)} bags, {fmtMT(totalKgAll)}</div>
+        <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}}>
+          {!allTime&&<MonthYearPicker month={month} year={year} setMonth={setMonth} setYear={setYear}/>}
+          <button className={`btn btn-sm ${allTime?'btn-amber':'btn-ghost'}`} style={{marginTop:10}} onClick={()=>setAllTime(v=>!v)}>{allTime?'✓ Searching all months (click to go back)':'🔍 Search all months'}</button>
+        </div>
       </div>
       <div style={{display:'flex',gap:8}}>
         {ax('dispatch','log')&&<button className="btn btn-green" onClick={()=>setShowDF(v=>!v)}>+ Log dispatch</button>}
@@ -4172,15 +4267,15 @@ if(!(await sdGuardDispatch(dForm.date,prod,dForm.qty_bags))) return;
             </select>
           </Field>
           <Field label="Depot ★">
-  <select className="form-input" value={dForm.depot_name} onChange={e=>{
-  const dep=depots.find(x=>x.name===e.target.value);
-  df('depot_name',e.target.value);
-  if(dep?.district) df('district',dep.district);
-}}>
-    <option value="">-- Select depot --</option>
-    {depotChoices.map(d=>{ const w=workOrders.find(x=>String(x.id)===String(dForm.work_order_id)); return <option key={d.id} value={d.name}>{d.name}{w?` · ${fmt(depotPending(w,d.name))} pkts pending`:''}</option>; })}
-  </select>
-</Field>
+            <select className="form-input" value={dForm.depot_name} onChange={e=>{
+              const dep=depots.find(x=>x.name===e.target.value);
+              df('depot_name',e.target.value);
+              if(dep?.district) df('district',dep.district);
+            }}>
+              <option value="">-- Select depot --</option>
+              {depotChoices.map(d=>{ const w=workOrders.find(x=>String(x.id)===String(dForm.work_order_id)); return <option key={d.id} value={d.name}>{d.name}{w?` · ${fmt(depotPending(w,d.name))} pkts pending`:''}</option>; })}
+            </select>
+          </Field>
           <Field label="District"><input className="form-input" value={dForm.district} onChange={e=>df('district',e.target.value)} placeholder="Auto-fills from depot, editable"/></Field>
           <Field label="Bags dispatched ★"><input type="number" className="form-input" style={{fontWeight:600}} value={dForm.qty_bags} onChange={e=>df('qty_bags',e.target.value)}/></Field>
           <Field label="Vehicle no. ★"><input className="form-input" value={dForm.vehicle_no} onChange={e=>df('vehicle_no',e.target.value.toUpperCase())}/></Field>
@@ -4190,23 +4285,149 @@ if(!(await sdGuardDispatch(dForm.date,prod,dForm.qty_bags))) return;
       </FormCard>
     )}
 
-    <div className="section-label">{periodLabel} dispatch log</div>
+    {/* ═════════ SMART FILTER PANEL ═════════ */}
+    <div className="card" style={{marginBottom:14,borderLeft:'3px solid var(--blue)'}}>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap',marginBottom:10}}>
+        <div className="section-label" style={{marginBottom:0}}>Smart filters</div>
+        <div style={{display:'flex',gap:6,flexWrap:'wrap'}}>
+          <button className="btn btn-ghost btn-sm" onClick={()=>setShowAdv(v=>!v)}>{showAdv?'Hide advanced ▴':'Advanced ▾'}</button>
+          {activeN>0&&<button className="btn btn-red btn-sm" onClick={clearAll}>Clear all ({activeN})</button>}
+        </div>
+      </div>
+      <input style={{width:'100%'}} placeholder="🔍 Type anything: invoice, vehicle (KL13P8901), batch, depot, work order, product, bags, date, notes… several words work together" value={flt.q} onChange={e=>ff('q',e.target.value)}/>
+      <div style={{display:'flex',gap:6,flexWrap:'wrap',marginTop:10,alignItems:'center'}}>
+        <span className="dim" style={{fontSize:12}}>Scheme:</span>
+        {['All',...schemeNames].map(s=>{
+          const o=s==='All'?{n:dispatches.length,bags:totalBags}:(schemeAll[s]||{n:0,bags:0});
+          return <button key={s} className={`btn btn-sm ${flt.scheme===s?'btn-amber':'btn-ghost'}`} onClick={()=>ff('scheme',s)}>{s} · {o.n} · {fmt(o.bags)} bags</button>;
+        })}
+      </div>
+      {showAdv&&(<div className="form-grid" style={{marginTop:12}}>
+        <Field label="Work order">
+          <select className="form-input" value={flt.woId} onChange={e=>ff('woId',e.target.value)}>
+            <option value="">All work orders</option>
+            {workOrders.map(w=><option key={w.id} value={String(w.id)}>{w.work_order_no} · {w.scheme} · pending {fmt(woPending(w))} pkts</option>)}
+          </select>
+        </Field>
+        <Field label="Depot">
+          <select className="form-input" value={flt.depot} onChange={e=>ff('depot',e.target.value)}>
+            <option value="">All depots</option>
+            {depotNames.map(n=><option key={n} value={n}>{n}</option>)}
+          </select>
+        </Field>
+        <Field label="District">
+          <select className="form-input" value={flt.district} onChange={e=>ff('district',e.target.value)}>
+            <option value="">All districts</option>
+            {districtNames.map(n=><option key={n} value={n}>{n}</option>)}
+          </select>
+        </Field>
+        <Field label="Bags from"><input type="number" step="any" className="form-input" value={flt.minBags} onChange={e=>ff('minBags',e.target.value)} placeholder="e.g. 100"/></Field>
+        <Field label="Bags to"><input type="number" step="any" className="form-input" value={flt.maxBags} onChange={e=>ff('maxBags',e.target.value)} placeholder="e.g. 250"/></Field>
+        <Field label="Date from"><input type="date" className="form-input" value={flt.from} onChange={e=>ff('from',e.target.value)}/></Field>
+        <Field label="Date to"><input type="date" className="form-input" value={flt.to} onChange={e=>ff('to',e.target.value)}/></Field>
+        <Field label="Show only">
+          <select className="form-input" value={flt.flag} onChange={e=>ff('flag',e.target.value)}>
+            <option value="All">Everything</option>
+            <option value="any">Anything with a warning</option>
+            <option value="dup">Possible duplicates</option>
+            <option value="reuse">Invoice no. used on different dates</option>
+            <option value="mismatch">Scheme ≠ work order scheme</option>
+            <option value="nowo">No work order linked</option>
+            <option value="novehicle">No vehicle number</option>
+          </select>
+        </Field>
+        <Field label="Sort by">
+          <select className="form-input" value={flt.sort} onChange={e=>ff('sort',e.target.value)}>
+            <option value="new">Newest first</option>
+            <option value="old">Oldest first</option>
+            <option value="heavy">Most bags first</option>
+            <option value="light">Fewest bags first</option>
+            <option value="depot">Depot A–Z</option>
+            <option value="inv">Invoice number</option>
+          </select>
+        </Field>
+      </div>)}
+    </div>
+
+    {/* ═════════ WORK ORDERS AT A GLANCE ═════════ */}
+    <div className="card" style={{marginBottom:14}}>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap',marginBottom:8}}>
+        <div className="section-label" style={{marginBottom:0}}>Work orders at a glance — click a row to see only its dispatches</div>
+        <button className="btn btn-ghost btn-sm" onClick={()=>setShowOrders(v=>!v)}>{showOrders?'Hide ▴':'Show ▾'}</button>
+      </div>
+      {showOrders&&(<TableWrap><table>
+        <thead><tr><th>Work order</th><th>Scheme</th><th>Date</th><th>Allotted (pkts)</th><th>Pending (pkts)</th><th>Dispatches in view</th><th>Check</th></tr></thead>
+        <tbody>
+          {orderRows.length===0&&<tr><td colSpan={7}><Empty msg="No work orders to show."/></td></tr>}
+          {orderRows.map(w=>{
+            const iv=inView[String(w.id)]||{n:0,bags:0};
+            const rb=rawBal(w), pend=woPending(w), done=woComplete(w), over=rb<-(Number(w.total_pkts)||0)*woTol/100-0.5;
+            const sc=SC[w.scheme]||'var(--muted)';
+            return(<tr key={w.id} style={{cursor:'pointer',background:flt.woId===String(w.id)?'color-mix(in srgb, var(--blue) 10%, transparent)':undefined}} onClick={()=>ff('woId',flt.woId===String(w.id)?'':String(w.id))}>
+              <td><strong className="mono" style={{fontSize:12}}>{w.work_order_no}</strong></td>
+              <td><span className="badge" style={{background:`color-mix(in srgb, ${sc} 18%, transparent)`,color:sc}}>{w.scheme}</span></td>
+              <td className="mono dim">{w.work_order_date}</td>
+              <td className="mono">{fmt(w.total_pkts)}</td>
+              <td className="mono" style={{fontWeight:700,color:over?'var(--red)':done?'var(--green)':'var(--amber)'}}>{fmt(pend)}</td>
+              <td className="mono">{iv.n} · {fmt(iv.bags)} bags</td>
+              <td style={{fontSize:12,whiteSpace:'normal'}}>
+                {over?<span style={{color:'var(--red)',fontWeight:600}}>Over-dispatched by {fmt(-rb)} pkts — a dispatch may be logged here by mistake</span>
+                  :done?<span style={{color:'var(--green)'}}>Complete ✓</span>
+                  :<span style={{color:'var(--amber)'}}>{fmt(pend)} pkts still to dispatch</span>}
+              </td>
+            </tr>);
+          })}
+        </tbody>
+      </table></TableWrap>)}
+      {!allTime&&<div className="dim" style={{fontSize:11,marginTop:6}}>Only the selected month's dispatches are loaded. Press “Search all months” (top of the page) to search every dispatch ever logged.</div>}
+    </div>
+
+    {/* ═════════ RESULTS ═════════ */}
+    <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:8,marginBottom:10}}>
+      <div style={{fontSize:13}}>
+        Showing <strong>{shown.length}</strong> of {dispatches.length} dispatches · <strong>{fmt(shownBags)}</strong> bags · <strong>{fmtMT(shownKg)}</strong>
+        {Object.keys(schemeShown).sort().map(s=>(<span key={s} className="badge" style={{marginLeft:6,background:`color-mix(in srgb, ${SC[s]||'var(--muted)'} 18%, transparent)`,color:SC[s]||'var(--muted)'}}>{s}: {schemeShown[s].n} · {fmt(schemeShown[s].bags)} bags</span>))}
+      </div>
+      <button className="btn btn-ghost btn-sm" onClick={exportCsv} disabled={rows.length===0}>⬇ Download CSV</button>
+    </div>
+
     <TableWrap><table>
-      <thead><tr><th>Date</th><th>Invoice</th><th>Scheme</th><th>Product</th><th>Depot</th><th>District</th><th>Bags</th><th></th></tr></thead>
+      <thead><tr><th>Date</th><th>Invoice</th><th>Work order</th><th>Scheme</th><th>Product</th><th>Depot</th><th>District</th><th>Bags</th><th>Weight</th><th>Vehicle</th><th>Batch</th><th>Flags</th><th></th></tr></thead>
       <tbody>
-        {dispatches.length===0&&<tr><td colSpan={8}><Empty msg={`No dispatches in ${periodLabel}.`}/></td></tr>}
-        {dispatches.map(d=>(<tr key={d.id}>
-          <td className="mono dim">{d.date}</td>
-          <td><strong>{d.invoice_no}</strong></td>
-          <td><span className="badge badge-blue">{d.scheme}</span></td>
-          <td>{d.product?.product_name||'—'}</td>
-          <td>{d.depot_name}</td>
-          <td className="mono">{d.district}</td>
-          <td><strong style={{color:'var(--green)',fontFamily:'var(--mono)'}}>{fmt(d.qty_bags)}</strong></td>
-          <td>{ax('dispatch','delete')&&<button className="btn btn-red btn-sm" onClick={()=>delD(d)}>✕</button>}</td>
-        </tr>))}
+        {rows.length===0&&<tr><td colSpan={13}><Empty msg="No dispatches match these filters."/></td></tr>}
+        {rows.slice(0,showN).map(d=>{
+          const fl=flagsOf(d), sc=SC[d.scheme]||'var(--muted)';
+          return(<tr key={d.id}>
+            <td className="mono dim">{d.date}</td>
+            <td><strong>{d.invoice_no}</strong>{d.delivery_order_no&&<div className="dim" style={{fontSize:11}}>DO {d.delivery_order_no}</div>}</td>
+            <td><strong title="Click to show only this work order" onClick={()=>d.work_order_id&&ff('woId',String(d.work_order_id))} style={{color:'var(--amber)',fontFamily:'var(--mono)',cursor:d.work_order_id?'pointer':'default'}}>{woNoOf(d)||'—'}</strong></td>
+            <td><span className="badge" style={{background:`color-mix(in srgb, ${sc} 18%, transparent)`,color:sc}}>{d.scheme}</span></td>
+            <td>{d.product?.product_name||'—'}</td>
+            <td><span title="Click to show only this depot" onClick={()=>d.depot_name&&ff('depot',d.depot_name)} style={{cursor:'pointer'}}>{d.depot_name}</span></td>
+            <td className="mono">{d.district}</td>
+            <td><strong style={{color:'var(--green)',fontFamily:'var(--mono)'}}>{fmt(d.qty_bags)}</strong></td>
+            <td className="mono dim">{fmtMT(kgOf(d))}</td>
+            <td className="dim">{d.vehicle_no||'—'}</td>
+            <td className="mono dim">{d.batch_no||'—'}</td>
+            <td style={{whiteSpace:'normal'}}>
+              {fl.includes('dup')&&<span className="badge badge-amber">Duplicate?</span>}{' '}
+              {fl.includes('reuse')&&<span className="badge badge-amber">Invoice reused</span>}{' '}
+              {fl.includes('mismatch')&&<span className="badge badge-red">Scheme mismatch</span>}{' '}
+              {fl.includes('nowo')&&<span className="badge badge-muted">No work order</span>}{' '}
+              {fl.includes('novehicle')&&<span className="badge badge-muted">No vehicle</span>}
+            </td>
+            <td>{ax('dispatch','delete')&&<button className="btn btn-red btn-sm" onClick={()=>delD(d)}>✕</button>}</td>
+          </tr>);
+        })}
       </tbody>
+      {rows.length>0&&<tfoot><tr style={{borderTop:'2px solid var(--border2)',fontWeight:700}}>
+        <td colSpan={7}>{rows.length} dispatch{rows.length===1?'':'es'} in view</td>
+        <td className="mono">{fmt(shownBags)}</td>
+        <td className="mono">{fmtMT(shownKg)}</td>
+        <td colSpan={4}></td>
+      </tr></tfoot>}
     </table></TableWrap>
+    {rows.length>showN&&<div style={{textAlign:'center',marginTop:12}}><button className="btn btn-ghost btn-sm" onClick={()=>setShowN(n=>n+100)}>Show more ({rows.length-showN} left)</button></div>}
   </div>);
 }
 
