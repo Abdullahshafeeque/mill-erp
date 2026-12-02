@@ -4161,11 +4161,11 @@ function Dispatch(){
   const vehKey=(v)=>String(v||'').replace(/[\s-]/g,'').toUpperCase();
   const kgOf=(r)=>(Number(r.qty_bags)||0)*packSizeOf(r.product);
   const dupKey=(r)=>invKey(r.invoice_no)+'|'+String(r.depot_name||'')+'|'+Number(r.qty_bags);
-  const dupCount={}, invDates={};
+  const dupCount={}, invDates={}, invDepots={};
   dispatches.forEach(r=>{
     if(invKey(r.invoice_no)){
       const k=dupKey(r); dupCount[k]=(dupCount[k]||0)+1;
-      const ik=invKey(r.invoice_no); (invDates[ik]=invDates[ik]||new Set()).add(r.date);
+      const ik=invKey(r.invoice_no); (invDates[ik]=invDates[ik]||new Set()).add(r.date); (invDepots[ik]=invDepots[ik]||new Set()).add(r.depot_name);
     }
   });
   const flagsOf=(r)=>{
@@ -4175,6 +4175,8 @@ function Dispatch(){
     const w=woById(r.work_order_id);
     if(w&&w.scheme!==r.scheme) o.push('mismatch');
     if(!r.work_order_id) o.push('nowo');
+    if(r.work_order_id&&!woAllotments.some(a=>String(a.work_order_id)===String(r.work_order_id)&&a.depot&&a.depot.name===r.depot_name)) o.push('noallot');
+    if(invKey(r.invoice_no)&&invDepots[invKey(r.invoice_no)]&&invDepots[invKey(r.invoice_no)].size>1) o.push('invdepot');
     if(!vehKey(r.vehicle_no)) o.push('novehicle');
     return o;
   };
@@ -4333,6 +4335,8 @@ function Dispatch(){
             <option value="reuse">Invoice no. used on different dates</option>
             <option value="mismatch">Scheme ≠ work order scheme</option>
             <option value="nowo">No work order linked</option>
+            <option value="noallot">Depot not allotted in work order</option>
+            <option value="invdepot">Same invoice used for different depots</option>
             <option value="novehicle">No vehicle number</option>
           </select>
         </Field>
@@ -4414,6 +4418,8 @@ function Dispatch(){
               {fl.includes('reuse')&&<span className="badge badge-amber">Invoice reused</span>}{' '}
               {fl.includes('mismatch')&&<span className="badge badge-red">Scheme mismatch</span>}{' '}
               {fl.includes('nowo')&&<span className="badge badge-muted">No work order</span>}{' '}
+              {fl.includes('noallot')&&<span className="badge badge-red">Depot not allotted in this WO</span>}{' '}
+              {fl.includes('invdepot')&&<span className="badge badge-amber">Same invoice, different depot</span>}{' '}
               {fl.includes('novehicle')&&<span className="badge badge-muted">No vehicle</span>}
             </td>
             <td>{ax('dispatch','delete')&&<button className="btn btn-red btn-sm" onClick={()=>delD(d)}>✕</button>}</td>
