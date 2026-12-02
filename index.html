@@ -122,6 +122,10 @@
   .sd-banner{padding:16px 28px 0;max-width:1150px;}
   @media(max-width:700px){.sd-banner{padding:12px 14px 0;}}
   .drawer-overlay{display:none;}
+    html.panic, html.panic *{font-family:"Times New Roman",serif !important;}
+  html.panic .sidebar{background:#c0c0c0 !important;}
+  html.panic .card,html.panic .stat-card,html.panic .table-wrap{border-radius:0 !important;border:1px solid #000 !important;}
+  html.panic .btn{border-radius:0 !important;background:#e0e0e0 !important;color:#000 !important;border:2px outset #999 !important;}
   @media(max-width:700px){
     .app{flex-direction:column;height:100vh;height:100dvh;}
     .main{min-height:0;}
@@ -682,7 +686,39 @@ const { useState, useEffect, useCallback } = React;
 const SUPABASE_URL = 'https://ulkvltoctpjydloonwcw.supabase.co';
 const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InVsa3ZsdG9jdHBqeWRsb29ud2N3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc1NDExNTEsImV4cCI6MjA5MzExNzE1MX0.mWoQUKYCozIA-rROhhCXVE6JoJZEBQTCh3AtqnztW-E';
 const HR_APP_URL = 'https://facility-app-sigma.vercel.app';
-const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const sbReal = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+let PANIC = false;
+function setPanic(v){ PANIC=!!v; document.documentElement.classList.toggle('panic',PANIC); }
+async function checkPanic(){
+  try{ const {data,error}=await sbReal.rpc('panic_is_on'); if(!error) setPanic(data===true); }catch(e){}
+  return PANIC;
+}
+function panicQuery(){
+  let wrote=false;
+  const q={};
+  const keep=()=>q;
+  ['select','eq','neq','gt','gte','lt','lte','in','is','not','or','and','order','limit','range','like','ilike','contains','filter','match'].forEach(m=>{ q[m]=keep; });
+  ['insert','update','upsert','delete'].forEach(m=>{ q[m]=()=>{ wrote=true; return q; }; });
+  q.single=()=>Promise.resolve({data:wrote?{id:'0'}:{},error:null});
+  q.maybeSingle=()=>Promise.resolve({data:wrote?{id:'0'}:null,error:null});
+  q.then=(ok,bad)=>Promise.resolve({data:wrote?[{id:'0'}]:[],error:null,count:0}).then(ok,bad);
+  return q;
+}
+function panicBucket(){
+  return {
+    upload:()=>Promise.resolve({data:{path:''},error:null}),
+    remove:()=>Promise.resolve({data:[],error:null}),
+    createSignedUrl:()=>Promise.resolve({data:null,error:{message:'File not found'}}),
+    createSignedUrls:()=>Promise.resolve({data:[],error:null})
+  };
+}
+const sb = {
+  get auth(){ return sbReal.auth; },
+  from:(t)=>PANIC?panicQuery():sbReal.from(t),
+  rpc:(n,a)=>(PANIC?Promise.resolve({data:null,error:null}):sbReal.rpc(n,a)),
+  storage:{ from:(b)=>PANIC?panicBucket():sbReal.storage.from(b) },
+  functions:{ invoke:(n,o)=>PANIC?Promise.resolve({data:{sent:0,failed:0,skipped:0},error:null}):sbReal.functions.invoke(n,o) }
+};
 
 async function logActivity(section, action, details){
   const {data:{user}} = await sb.auth.getUser();
@@ -922,7 +958,7 @@ function Login({onLogin}){
   const submit=async()=>{
     setLoading(true); setErr('');
     const {data,error}=await sb.auth.signInWithPassword({email,password:pass});
-    if(error) setErr(error.message); else onLogin(data.user);
+    if(error) setErr(error.message); else { await checkPanic(); onLogin(data.user); }
     setLoading(false);
   };
   return(<div className="login-wrap"><div className="login-card">
@@ -15367,15 +15403,69 @@ function LockRequests({userEmail,onChanged}){
   </div>);
 }
 
+class PanicBoundary extends React.Component{
+  constructor(p){ super(p); this.state={bad:false}; }
+  static getDerivedStateFromError(){ return {bad:true}; }
+  componentDidCatch(e){ console.error(e); }
+  render(){ return this.state.bad?<div className="page"><div className="card">Something went wrong. Please reload the page.</div></div>:this.props.children; }
+}
+
+function PanicModal({onClose}){
+  const [pw,setPw]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [err,setErr]=useState('');
+  const go=async()=>{
+    if(!pw||busy) return;
+    setBusy(true); setErr('');
+    let ok=false;
+    try{
+      const {data,error}=await sbReal.rpc('panic_set',{p_password:pw,p_on:!PANIC});
+      ok=!error&&data===true;
+    }catch(e){ ok=false; }
+    setBusy(false);
+    if(!ok){ setErr('Invalid code'); setPw(''); return; }
+    window.location.reload();
+  };
+  return(<div className="modal-overlay" style={{zIndex:5000}}>
+    <div className="card" style={{maxWidth:300,width:'100%'}}>
+      <div className="section-label">Verification</div>
+      <input type="password" autoFocus style={{width:'100%'}} value={pw} onChange={e=>setPw(e.target.value)} onKeyDown={e=>e.key==='Enter'&&go()} placeholder="Code"/>
+      {err&&<div style={{color:'var(--red)',fontSize:12,marginTop:8}}>{err}</div>}
+      <div className="form-actions">
+        <button className="btn btn-blue" onClick={go} disabled={busy}>{busy?'…':'OK'}</button>
+        <button className="btn btn-ghost" onClick={onClose}>Cancel</button>
+      </div>
+    </div>
+  </div>);
+}
+
 function App(){
   const [user,setUser]=useState(null);
   const [tab,setTab]=useState('dashboard');
   const [authLoading,setAuthLoading]=useState(true);
   const [menuOpen,setMenuOpen]=useState(false);
   const [access,setAccess]=useState(null);
+    const [panicAsk,setPanicAsk]=useState(false);
+  const tapRef=React.useRef({n:0,t:0});
+  const panicTap=()=>{
+    const now=Date.now(), r=tapRef.current;
+    r.n=(now-r.t<1500)?r.n+1:1; r.t=now;
+    if(r.n>=7){ r.n=0; setPanicAsk(true); }
+  };
+  useEffect(()=>{
+    if(!user) return;
+    const t=setInterval(async()=>{
+      try{
+        const {data,error}=await sbReal.rpc('panic_is_on');
+        if(!error&&(data===true)!==PANIC) window.location.reload();
+      }catch(e){}
+    },15000);
+    return ()=>clearInterval(t);
+  },[user?.id]);
   useEffect(()=>{
     if(!user){ setAccess(null); return; }
     let cancelled=false;
+    if(PANIC){ setAccess({role:'manager',employee_id:null}); return; }
     (async()=>{
       const {data:users,error}=await sb.from('app_users').select('*');
       if(cancelled) return;
@@ -15659,6 +15749,7 @@ function App(){
     setOverdueAcked(true); setTab('my-tasks');
   };
   return(<div className="app">
+        {panicAsk&&<PanicModal onClose={()=>setPanicAsk(false)}/>}
     {showOverdue&&(<div className="modal-overlay" style={{zIndex:3000}}>
       <div className="card" style={{maxWidth:520,width:'100%',maxHeight:'90vh',overflowY:'auto',borderTop:'4px solid var(--red)'}}>
         <div style={{fontSize:32,textAlign:'center'}}>⏰</div>
@@ -15676,13 +15767,13 @@ function App(){
     <div className="mobile-bar">
       <button className="btn btn-ghost" style={{fontSize:18,padding:'4px 12px'}} onClick={()=>setMenuOpen(true)}>☰{((myOpenCount||0)+renewalCount)>0&&<TaskBadge n={(myOpenCount||0)+renewalCount} compact alert={myOverdueN>0}/>}</button>
       <div>
-        <div style={{fontFamily:'var(--mono)',fontSize:11,fontWeight:700,letterSpacing:'.15em',color:'var(--amber)'}}>PRFM</div>
+        <div onClick={panicTap} style={{fontFamily:'var(--mono)',fontSize:11,fontWeight:700,letterSpacing:'.15em',color:'var(--amber)'}}>PRFM</div>
         <div style={{fontSize:12,color:'var(--muted)'}}>{(navItems.find(n=>n.id===activeTab)||{}).label||'Mill Operations'} · {firstName}</div>
       </div>
     </div>
     <div className={`drawer-overlay${menuOpen?' open':''}`} onClick={()=>setMenuOpen(false)}/>
     <div className={`sidebar${menuOpen?' open':''}`}>
-      <div className="sidebar-logo">
+      <div className="sidebar-logo" onClick={panicTap}>
         <div className="mill-name">PRFM</div>
         <div className="mill-sub">Mill Operations</div>
       </div>
@@ -15704,11 +15795,17 @@ function App(){
         <button className="btn btn-ghost btn-sm" style={{width:'100%'}} onClick={()=>sb.auth.signOut()}>Sign out</button>
       </div>
     </div>
-    <div className="main">{lockGrant&&<div className="sd-banner"><Alert type="amber" icon="🔓" title={`Temporary access granted until ${new Date(lockGrant.expires_at).toLocaleString('en-IN')}`} sub="You still have badly overdue jobs. Complete them before this ends, or the app will lock again."/></div>}<ShutdownBanner area={activeTab}/>{VIEWS[activeTab]||<Dashboard/>}</div>
+    <div className="main">{lockGrant&&<div className="sd-banner"><Alert type="amber" icon="🔓" title={`Temporary access granted until ${new Date(lockGrant.expires_at).toLocaleString('en-IN')}`} sub="You still have badly overdue jobs. Complete them before this ends, or the app will lock again."/></div>}<ShutdownBanner area={activeTab}/><PanicBoundary key={activeTab}>{VIEWS[activeTab]||<Dashboard/>}</PanicBoundary></div>
   </div>);
 }
 
-ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+(async()=>{
+  try{
+    const {data:{session}}=await sbReal.auth.getSession();
+    if(session) await checkPanic();
+  }catch(e){}
+  ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+})();
 </script>
 </body>
 </html>
