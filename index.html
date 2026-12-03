@@ -5197,6 +5197,504 @@ function StoreMovements({items,onBack}){
 }
 
 // ══════════════════════════════════════════════════════════
+// STORE · PROJECTION — how long will each material last?
+// ══════════════════════════════════════════════════════════
+const SP_DAYS=180;
+const spFree=(s)=>String(s||'').toLowerCase()==='private';
+const spNextMonth=(d)=>{ const [y,m]=d.split('-').map(Number); return m===12?`${y+1}-01-01`:`${y}-${String(m+1).padStart(2,'0')}-01`; };
+const spShort=(d)=>{ if(!d) return '—'; const y=d.slice(0,4); return `${d.slice(8)} ${MONTH_NAMES[Number(d.slice(5,7))-1].slice(0,3)}${y!==today.slice(0,4)?' '+y:''}`; };
+const spDur=(n)=>(n===null||n===undefined)?'—':n<=0?'today':n<60?`${Math.round(n)} day${Math.round(n)===1?'':'s'}`:`${(n/30.4).toFixed(1)} months`;
+
+async function spLoad(){
+  const from=licShift(today,-95);
+  const [prods,rules,recipes,lines,cs,ss,wos,lo,woS,packStart]=await Promise.all([
+    sb.from('product_master').select('*').then(repMust),
+    sb.from('product_packing_rules').select('*').then(repMust),
+    sb.from('product_recipes').select('*').then(repMust),
+    sb.from('recipe_lines').select('*').then(repMust),
+    sb.from('current_stock').select('*').then(repMust),
+    sb.from('raw_material_scheme_stock').select('*').then(repMust),
+    sb.from('work_orders').select('*').then(repMust),
+    sb.from('lifting_orders').select('*').then(repMust),
+    loadWoaSettings(),
+    cashSetting('packing_start_date'),
+  ]);
+  const [logs,tx,disp,rets]=await Promise.all([
+    fetchAllRows((a,b)=>sb.from('daily_production_log').select('date,product_id,production_bags').gte('date',from).order('date').order('id').range(a,b)),
+    fetchAllRows((a,b)=>sb.from('store_transactions').select('id,item_id,date,txn_type,qty,notes').gte('date',from).order('date').order('id').range(a,b)),
+    fetchAllRows((a,b)=>sb.from('supplyco_dispatches').select('id,work_order_id,qty_bags').not('work_order_id','is',null).order('id').range(a,b)),
+    fetchAllRows((a,b)=>sb.from('product_returns').select('id,work_order_id,qty_bags').not('work_order_id','is',null).order('id').range(a,b)).catch(()=>[]),
+  ]);
+  let sd=null; try{ sd=await sdLoadRows(); }catch(e){ sd=null; }
+  return {prods,rules,recipes,lines,cs,ss,wos,lo,tol:Number(woS.tolerance_pct)||0,packStart:packStart||null,logs,tx,disp,rets,sd};
+}
+
+function spCompute(D,o){
+  const L=o.lookback, lead=o.lead, cover=o.cover;
+  const from=licShift(today,-(L-1));
+  const pb={}; D.prods.forEach(p=>{ pb[String(p.id)]=p; });
+  const recent=licShift(today,-13);
+  const wt=(d)=>d>=recent?2:1;
+  const sum=(a,f)=>a.reduce((s,x)=>s+f(x),0);
+  const warn=[];
+
+  // ── production pace ──
+  let lastLog=null;
+  D.logs.forEach(r=>{ if(Number(r.production_bags)>0&&r.date<=today&&(!lastLog||r.date>lastLog)) lastLog=r.date; });
+  const pEnd=(lastLog&&lastLog>=from)?lastLog:null;
+  const pDays=pEnd?anDates(from,pEnd):[];
+  const pWt=sum(pDays,wt);
+  const plant=new Set(), prodBy={};
+  D.logs.forEach(r=>{
+    if(!pEnd||r.date<from||r.date>pEnd) return;
+    const b=Number(r.production_bags)||0; if(b<=0) return;
+    plant.add(r.date);
+    const k=String(r.product_id); const m=prodBy[k]=prodBy[k]||{}; m[r.date]=(m[r.date]||0)+b;
+  });
+  const plantWt=sum(Array.from(plant),wt);
+  const runProb=[0,1,2,3,4,5,6].map(w=>{ const ds=pDays.filter(d=>rjD(d).getDay()===w); return ds.length?ds.filter(d=>plant.has(d)).length/ds.length:0; });
+  if(plant.size===0) warn.push({t:'red',x:`No production was logged in the last ${L} days, so production-linked items cannot be projected. Only manual usage is used.`});
+  else if(lastLog&&rjDiff(lastLog,today)>=4) warn.push({t:'amber',x:`The last production entry is ${lastLog} (${rjDiff(lastLog,today)} days ago). The projection assumes the mill resumes at its usual pace.`});
+  if(!D.packStart) warn.push({t:'amber',x:'Packing auto-deduction has not been started (Product Recipes → Packing & consumables → Start deducting from). Store stock is not falling as production is entered, so book stock may be overstated. The projection still uses your packing rules as the physical need.'});
+
+  // ── simulation calendar ──
+  const sim0=(()=>{ const a=lastLog?licShift(lastLog,1):licShift(today,-10); const b=licShift(today,-10); const c=a>b?a:b; const t1=licShift(today,1); return c<t1?c:t1; })();
+  const iT=rjDiff(sim0,today);
+  const H=iT+SP_DAYS+1;
+  const dates=[]; for(let i=0;i<H;i++) dates.push(licShift(sim0,i));
+
+  // ── pending work orders ──
+  const supp=D.prods.filter(p=>!p.is_raw_material&&p.is_active!==false&&p.available_for_supplyco_dispatch!==false).sort((a,b)=>String(a.product_name).localeCompare(String(b.product_name)));
+  const prodForScheme=(s)=>{ if(!s) return null; const u=String(s).toUpperCase(); return supp.find(p=>String(p.product_name).toUpperCase().includes(u))||null; };
+  const sentBy={},retBy={};
+  D.disp.forEach(x=>{ const k=String(x.work_order_id); sentBy[k]=(sentBy[k]||0)+(Number(x.qty_bags)||0); });
+  D.rets.forEach(x=>{ const k=String(x.work_order_id); retBy[k]=(retBy[k]||0)+(Number(x.qty_bags)||0); });
+  const csBy={}; D.cs.forEach(r=>{ csBy[String(r.product_id)]=Number(r.qty_bags)||0; });
+  const woBy={}; let woNoProd=0;
+  D.wos.forEach(w=>{
+    const prod=prodForScheme(w.scheme);
+    const total=Number(w.total_pkts)||0;
+    if(!prod){ if(total>0) woNoProd++; return; }
+    const ppb=Number(prod.packets_per_bag)||1; const k=String(w.id);
+    const pend=Math.max(0,total-((sentBy[k]||0)-(retBy[k]||0))*ppb);
+    if(total<=0||pend<=total*D.tol/100) return;
+    const pid=String(prod.id);
+    (woBy[pid]=woBy[pid]||[]).push({id:k,no:w.work_order_no,scheme:w.scheme,deadline:w.deadline||null,pid,pname:prod.product_name,pkts:pend,bags:pend/ppb});
+  });
+  Object.keys(woBy).forEach(k=>woBy[k].sort((a,b)=>(a.deadline||'9999').localeCompare(b.deadline||'9999')));
+  if(woNoProd>0) warn.push({t:'amber',x:`${woNoProd} pending work order${woNoProd===1?' has':'s have'} no matching finished product (by scheme name) and ${woNoProd===1?'is':'are'} left out.`});
+
+  // ── wheat per bag, wheat stock, lifting arrivals ──
+  const recOf={}; D.recipes.forEach(r=>{ recOf[String(r.product_id)]=r; });
+  const linesOf={}; D.lines.forEach(l=>{ (linesOf[l.recipe_id]=linesOf[l.recipe_id]||[]).push(l); });
+  const wheatPer=(p)=>{
+    const out={}; const rec=recOf[String(p.id)]; if(!rec) return out;
+    const sz=packSizeOf(p)||1;
+    (linesOf[rec.id]||[]).forEach(l=>{
+      if(l.line_type!=='consumes') return;
+      const m=pb[String(l.material_id)]; if(!m||!m.is_raw_material||!m.has_schemes) return;
+      const sch=l.scheme||schemeFromName(p.product_name); if(!sch) return;
+      out[sch]=(out[sch]||0)+sz*Number(l.qty_per_unit);
+    });
+    return out;
+  };
+  const wheatBy={}; D.ss.forEach(r=>{ wheatBy[r.scheme]=(wheatBy[r.scheme]||0)+(Number(r.qty_kg)||0); });
+  const tomorrow=licShift(today,1);
+  const arrB={}, liftRows=[];
+  D.lo.forEach(l=>{
+    const allot=Number(l.allotted_kg)||0;
+    const bal=Math.max(0,allot-(Number(l.lifted_kg)||0));
+    if(bal<=0||bal<=allot*0.01) return;
+    let arr=null;
+    if(o.liftMode==='deadline') arr=(l.deadline&&l.deadline>today)?l.deadline:tomorrow;
+    else if(o.liftMode==='nextmonth') arr=spNextMonth((l.deadline&&l.deadline>=today)?l.deadline:today);
+    const eff=arr?(arr<dates[0]?dates[0]:arr):null;
+    liftRows.push({no:l.order_no,scheme:l.scheme,bal,deadline:l.deadline||null,arrive:eff});
+    if(eff){ const m=arrB[eff]=arrB[eff]||{}; m[l.scheme]=(m[l.scheme]||0)+bal; }
+  });
+
+  // ── shutdowns ──
+  const shutF={};
+  if(D.sd&&D.sd.S&&D.sd.S.enabled){
+    const ramp=Math.max(0,Number(D.sd.S.restart_ramp_days)||0);
+    (D.sd.rows||[]).filter(s=>s.status==='Approved').forEach(s=>{
+      const e=sdWinEnd(s);
+      for(let c=s.start_date;c<=e;c=licShift(c,1)) shutF[c]=0;
+      for(let k=1;k<=ramp;k++){ const c=licShift(e,k); if(shutF[c]===undefined) shutF[c]=0.5; }
+      if(e>=today) warn.push({t:'amber',x:`Approved shutdown "${s.title}" (${s.start_date} to ${e}) is included: no production on those days.`});
+    });
+  }
+
+  // ── product list ──
+  const fin=D.prods.filter(p=>!p.is_raw_material&&p.is_active!==false&&p.include_in_production_log!==false);
+  const ids=new Set(fin.map(p=>String(p.id)));
+  D.rules.forEach(r=>ids.add(String(r.product_id)));
+  Object.keys(woBy).forEach(k=>ids.add(k));
+  const list=[], byId={};
+  ids.forEach(id=>{
+    const p=pb[id]; if(!p||p.is_raw_material) return;
+    const m=prodBy[id]||{}; let num=0; Object.keys(m).forEach(d=>{ num+=wt(d)*m[d]; });
+    const wo=woBy[id]||[]; const W=sum(wo,w=>w.bags); const F=csBy[id]||0;
+    const wheat=wheatPer(p);
+    const x={id,p,name:p.product_name,rate:plantWt>0?num/plantWt:0,lam:pWt>0?num/pWt:0,wheat,wSchemes:Object.keys(wheat).filter(s=>!spFree(s)),wo,hasWO:wo.length>0,W,F,backlog:wo.length>0?Math.max(0,W-F):0};
+    list.push(x); byId[id]=x;
+    if(x.hasWO&&x.rate<=0) warn.push({t:'amber',x:`${x.name} has pending work orders but no production in the last ${L} days, so its pace is unknown and it is projected as not being produced.`});
+  });
+
+  // ── the simulation ──
+  const sim=(arr,limit)=>{
+    const out={}; list.forEach(x=>{ out[x.id]=new Array(H).fill(0); });
+    const Q={}; list.forEach(x=>{ Q[x.id]=x.backlog; });
+    const av={}; Object.keys(wheatBy).forEach(s=>{ av[s]=Math.max(0,wheatBy[s]); });
+    const wOut={};
+    for(let i=0;i<H;i++){
+      const d=dates[i], wd=rjD(d).getDay(), f=shutF[d]!==undefined?shutF[d]:1;
+      if(arr[d]) Object.keys(arr[d]).forEach(s=>{ av[s]=(av[s]||0)+arr[d][s]; });
+      const des={};
+      list.forEach(x=>{
+        let v=x.rate*runProb[wd]*f;
+        if(x.hasWO){ Q[x.id]+=x.lam; v=Math.min(v,Q[x.id]); }
+        des[x.id]=v;
+      });
+      if(limit){
+        const need={};
+        list.forEach(x=>{ if(des[x.id]<=0) return; x.wSchemes.forEach(s=>{ need[s]=(need[s]||0)+des[x.id]*x.wheat[s]; }); });
+        const ratio={};
+        Object.keys(need).forEach(s=>{ const a=av[s]||0; if(need[s]>a+1e-6){ ratio[s]=need[s]>0?a/need[s]:0; if(!wOut[s]) wOut[s]=d; } });
+        list.forEach(x=>{ let k=1; x.wSchemes.forEach(s=>{ if(ratio[s]!==undefined&&ratio[s]<k) k=ratio[s]; }); des[x.id]*=k; });
+        const used={};
+        list.forEach(x=>x.wSchemes.forEach(s=>{ used[s]=(used[s]||0)+des[x.id]*x.wheat[s]; }));
+        Object.keys(used).forEach(s=>{ av[s]=Math.max(0,(av[s]||0)-used[s]); });
+      }
+      list.forEach(x=>{ out[x.id][i]=des[x.id]; if(x.hasWO) Q[x.id]=Math.max(0,Q[x.id]-des[x.id]); });
+    }
+    return {out,wOut};
+  };
+  const A=sim(arrB,o.wheatLimit);
+  const W1=sim(arrB,true);
+  const W0=sim({},true);
+
+  const cumOf=(a)=>{ const c=[]; let s=0; a.forEach(v=>{ s+=v; c.push(s); }); return c; };
+  const etaIdx=(c,need)=>{ for(let i=0;i<c.length;i++) if(c[i]>=need-1e-9) return i; return null; };
+  const dAt=(x)=>{ if(x===null||x===undefined) return null; const d=licShift(sim0,Math.max(0,Math.floor(x))); return d<today?today:d; };
+
+  // ── work-order feasibility ──
+  const woRows=[], prodRows=[];
+  Object.keys(woBy).forEach(pid=>{
+    const x=byId[pid]; if(!x) return;
+    const c=cumOf(A.out[pid]);
+    let cb=0;
+    x.wo.forEach(w=>{
+      cb+=w.bags;
+      const need=Math.max(0,cb-x.F);
+      let v,col,eta=null;
+      if(need<=0.5){ v='Covered by finished stock'; col='var(--green)'; }
+      else{
+        const ei=etaIdx(c,need);
+        if(ei===null){
+          const ws=x.wSchemes.map(s=>A.wOut[s]).filter(Boolean).sort();
+          v=ws.length?`Stalls — wheat runs out ${spShort(ws[0])}`:`Not finished within ${SP_DAYS} days`; col='var(--red)';
+        }else{
+          eta=dAt(ei);
+          if(w.deadline){ const late=rjDiff(w.deadline,eta); if(late>0){ v=`Misses deadline by ${late} day${late===1?'':'s'}`; col='var(--red)'; } else if(late>=-2){ v='Tight'; col='var(--amber)'; } else { v='On time'; col='var(--green)'; } }
+          else{ v='No deadline set'; col='var(--muted)'; }
+        }
+      }
+      woRows.push({...w,need,eta,v,col});
+    });
+    const ei=x.backlog>0.5?etaIdx(c,x.backlog):0;
+    prodRows.push({x,clear:x.backlog>0.5?(ei===null?null:dAt(ei)):today,stalled:x.backlog>0.5&&ei===null,earliest:x.wo[0].deadline});
+  });
+
+  // ── wheat table ──
+  const wsch=new Set(Object.keys(wheatBy).filter(s=>!spFree(s)));
+  liftRows.forEach(l=>{ if(l.scheme&&!spFree(l.scheme)) wsch.add(l.scheme); });
+  list.forEach(x=>x.wSchemes.forEach(s=>wsch.add(s)));
+  const wheatRows=Array.from(wsch).sort().map(s=>{
+    const stock=Math.max(0,wheatBy[s]||0);
+    const perDay=sum(list,x=>x.wheat[s]?x.lam*x.wheat[s]:0);
+    const lifts=liftRows.filter(l=>l.scheme===s);
+    const arrs=lifts.map(l=>l.arrive).filter(Boolean).sort();
+    return {s,stock,perDay,cover:perDay>0?stock/perDay:null,pend:sum(lifts,l=>l.bal),arrive:arrs[0]||null,
+      woNeed:sum(list,x=>(x.hasWO&&x.wheat[s])?x.backlog*x.wheat[s]:0),
+      outWith:W1.wOut[s]||null,outWithout:W0.wOut[s]||null};
+  });
+  wheatRows.forEach(w=>{ if(w.woNeed>w.stock+w.pend+1) warn.push({t:'red',x:`Wheat ${w.s}: pending work orders need about ${repMt(w.woNeed)} MT of wheat but only ${repMt(w.stock)} MT is in stock${w.pend>0?` plus ${repMt(w.pend)} MT still to lift`:''}.`}); });
+
+  // ── per-item history + forecast ──
+  const rulesOf={};
+  D.rules.forEach(r=>{
+    const p=pb[String(r.product_id)]; if(!p) return;
+    const per=Number(r.qty_per_unit)*(r.basis==='packet'?(Number(p.packets_per_bag)||1):1);
+    (rulesOf[String(r.store_item_id)]=rulesOf[String(r.store_item_id)]||[]).push({pid:String(r.product_id),per});
+  });
+  const tDays=anDates(from,today), tWt=sum(tDays,wt);
+  const autoFrom=(D.packStart&&D.packStart>from)?D.packStart:from;
+  const aDays=autoFrom<=today?anDates(autoFrom,today):[]; const aWt=sum(aDays,wt);
+  const hist={};
+  D.tx.forEach(t=>{
+    if(t.date<from||t.date>today) return;
+    const q=Number(t.qty)||0, n=String(t.notes||'');
+    const auto=n.startsWith('Auto — production'), rev=auto&&n.includes('(reversal)');
+    const h=hist[String(t.item_id)]=hist[String(t.item_id)]||{man:{},auto:{},events:0};
+    if(auto){ const v=t.txn_type==='Used / Issued'?q:(rev&&t.txn_type==='Received'?-q:0); if(v) h.auto[t.date]=(h.auto[t.date]||0)+v; }
+    else if(t.txn_type!=='Received'){ h.man[t.date]=(h.man[t.date]||0)+q; h.events++; }
+  });
+  const ro=(cum,mult,limit)=>{
+    for(let i=0;i<cum.length;i++){
+      if(cum[i]*mult>limit+1e-9){ const prev=i?cum[i-1]*mult:0; const step=cum[i]*mult-prev; return i+(step>0?(limit-prev)/step:0); }
+    }
+    return null;
+  };
+  const tgtIdx=Math.min(H-1,Math.max(0,rjDiff(sim0,licShift(today,lead+cover))));
+
+  const itemRows=D.items.map(it=>{
+    const id=String(it.id), stock=Number(it.qty)||0, minq=Number(it.min_qty)||0;
+    const rl=rulesOf[id]||[]; const h=hist[id]||{man:{},auto:{},events:0};
+    let man=0; tDays.forEach(d=>{ man+=wt(d)*(h.man[d]||0); }); const manRate=tWt?man/tWt:0;
+    let au=0; aDays.forEach(d=>{ au+=wt(d)*(h.auto[d]||0); }); const autoRate=aWt?au/aWt:0;
+    const trendRate=manRate+autoRate;
+    const u=new Array(H).fill(0);
+    rl.forEach(r=>{ const arr=A.out[r.pid]; if(!arr) return; for(let i=0;i<H;i++) u[i]+=arr[i]*r.per; });
+    for(let i=0;i<H;i++){ if(dates[i]>today) u[i]+=manRate; }
+    const cum=cumOf(u);
+    let s30=0; for(let i=Math.max(0,iT+1);i<=Math.min(H-1,iT+30);i++) s30+=u[i];
+    const fc30=s30/30;
+    const wk=[]; for(let b=0;b+7<=tDays.length;b+=7){ let s=0; for(let k=b;k<b+7;k++){ const d=tDays[k]; s+=(h.man[d]||0)+(h.auto[d]||0); } wk.push(s); }
+    const cv=wk.length>=3?anCv(wk):0.5;
+    const spread=Math.min(0.6,0.12+0.5*cv);
+    const conf=spread<0.25?'High':spread<0.4?'Medium':'Low';
+    const idx=stock<=0?0:ro(cum,1,stock), idxLo=stock<=0?0:ro(cum,1+spread,stock), idxHi=stock<=0?0:ro(cum,1-spread,stock);
+    const runDate=dAt(idx), daysTo=runDate?rjDiff(today,runDate):null;
+    const earliest=dAt(idxLo), latest=dAt(idxHi);
+    const minIdx=(minq>0&&stock>minq)?ro(cum,1,stock-minq):null;
+    const minDate=minq>0?(stock<=minq?today:dAt(minIdx)):null;
+    const orderBy=runDate?licShift(runDate,-lead):null;
+    const need=Math.max(0,cum[tgtIdx]-stock);
+    const linked=rl.filter(r=>byId[r.pid]&&byId[r.pid].hasWO);
+    const woNeed=linked.length?sum(linked,r=>byId[r.pid].backlog*r.per):null;
+    const drivers=rl.map(r=>{ const x=byId[r.pid]; const arr=A.out[r.pid]||[]; let s=0; for(let i=Math.max(0,iT+1);i<=Math.min(H-1,iT+30);i++) s+=arr[i]||0; return {name:x?x.name:'(removed product)',per:r.per,bags30:s/30,use30:s/30*r.per,backlog:x&&x.hasWO?x.backlog:null}; });
+    const wstops=[]; rl.forEach(r=>{ const x=byId[r.pid]; if(x) x.wSchemes.forEach(s=>{ if(A.wOut[s]) wstops.push({s,d:A.wOut[s]}); }); });
+    wstops.sort((a,b)=>a.d.localeCompare(b.d));
+    const usage=trendRate>0||fc30>0;
+    let status='ok', label='OK';
+    if(!usage){ status='idle'; label='No usage'; }
+    else if(stock<=0){ status='crit'; label='Empty'; }
+    else if(woNeed!==null&&woNeed>stock+1e-6){ status='crit'; label='Short for work orders'; }
+    else if(daysTo!==null&&daysTo<=lead){ status='crit'; label='Order now'; }
+    else if(daysTo!==null&&daysTo<=lead+14){ status='warn'; label='Order soon'; }
+    else if(minq>0&&stock<=minq){ status='warn'; label='Below minimum'; }
+    return {it,id,stock,minq,unit:it.unit,rl,manRate,autoRate,trendRate,fc30,cum,idx,runDate,daysTo,earliest,latest,minDate,orderBy,need,woNeed,drivers,wstops,spread,conf,
+      trendCover:trendRate>0?stock/trendRate:null,status,label,usage};
+  });
+
+  return {items:itemRows,woRows,prodRows,wheatRows,liftRows,warn,M:{sim0,iT,H,dates},lastLog,plantDays:plant.size};
+}
+
+function spChart(r,M){
+  const i1=Math.max(0,M.iT+1);
+  const last=Math.min(M.H-1,r.idx!==null?Math.floor(r.idx)+25:M.iT+60);
+  const end=Math.max(last,Math.min(M.H-1,i1+30));
+  const labels=[today],vals=[r.stock],lo=[r.stock],hi=[r.stock],s2=[r.stock];
+  for(let i=i1;i<=end;i++){
+    labels.push(M.dates[i]);
+    vals.push(Math.max(0,r.stock-r.cum[i]));
+    lo.push(Math.max(0,r.stock-r.cum[i]*(1+r.spread)));
+    hi.push(Math.max(0,r.stock-r.cum[i]*(1-r.spread)));
+    s2.push(Math.max(0,r.stock-r.trendRate*Math.max(0,rjDiff(today,M.dates[i]))));
+  }
+  return {labels,vals,lo,hi,s2};
+}
+
+function StoreProjection({items,onBack}){
+  const [D,setD]=useState(null);
+  const [loading,setLoading]=useState(true);
+  const [err,setErr]=useState('');
+  const [lookback,setLookback]=useState(60);
+  const [liftMode,setLiftMode]=useState('nextmonth');
+  const [wheatLimit,setWheatLimit]=useState(true);
+  const [lead,setLead]=useState(7);
+  const [cover,setCover]=useState(30);
+  const [cat,setCat]=useState('All');
+  const [search,setSearch]=useState('');
+  const [onlyRisk,setOnlyRisk]=useState(false);
+  const [open,setOpen]=useState(null);
+
+  useEffect(()=>{
+    let c=false; setLoading(true); setErr('');
+    spLoad().then(d=>{ if(!c){ setD(d); setLoading(false); } }).catch(e=>{ if(!c){ setErr(e.message||String(e)); setLoading(false); } });
+    return ()=>{c=true;};
+  },[]);
+
+  const R=React.useMemo(()=>{
+    if(!D) return null;
+    try{ return spCompute({...D,items},{lookback,liftMode,wheatLimit,lead:Math.max(0,Number(lead)||0),cover:Math.max(0,Number(cover)||0)}); }
+    catch(e){ console.error(e); return {error:e.message||String(e)}; }
+  },[D,items,lookback,liftMode,wheatLimit,lead,cover]);
+
+  const rank={crit:0,warn:1,ok:2,idle:3};
+  const cats=['All',...Array.from(new Set(items.map(x=>x.category))).filter(Boolean)];
+  const colOf={crit:'var(--red)',warn:'var(--amber)',ok:'var(--green)',idle:'var(--muted)'};
+  const badgeOf={crit:'badge-red',warn:'badge-amber',ok:'badge-green',idle:'badge-muted'};
+
+  let rows=[];
+  if(R&&!R.error){
+    const q=search.trim().toLowerCase();
+    rows=R.items.filter(r=>(cat==='All'||r.it.category===cat)&&(!q||String(r.it.item_name).toLowerCase().includes(q))&&(!onlyRisk||r.status==='crit'||r.status==='warn'))
+      .sort((a,b)=>rank[a.status]-rank[b.status]||((a.daysTo===null?1e9:a.daysTo)-(b.daysTo===null?1e9:b.daysTo))||String(a.it.item_name).localeCompare(String(b.it.item_name)));
+  }
+
+  const csv=()=>{ if(!R||R.error) return; downloadCSV(`store_projection_${today}.csv`,
+    ['Item','Category','Unit','Stock now','Used per day (history)','Forecast per day (next 30d)','Trend cover (days)','Projected runout','Earliest','Latest','Hits minimum','Needed for pending work orders','Order by','Suggested order qty','Status'],
+    rows.map(r=>[r.it.item_name,r.it.category,r.unit,r.stock,r3(r.trendRate),r3(r.fc30),r.trendCover===null?'':r.trendCover.toFixed(1),r.runDate||'',r.earliest||'',r.latest||'',r.minDate||'',r.woNeed===null?'':r3(r.woNeed),r.orderBy||'',r.need>0?Math.ceil(r.need):'',r.label])); };
+
+  if(loading) return <Loading/>;
+  const num=(v,u)=>`${qtyFmt(Number(Number(v).toFixed(2)))}${u?' '+u:''}`;
+
+  return(<div className="page" style={{maxWidth:1300}}>
+    <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-end',marginBottom:20,flexWrap:'wrap',gap:12}}>
+      <div className="page-header" style={{marginBottom:0}}>
+        <div className="page-label">Inventory</div>
+        <div className="page-title">Projection — how long will each material last?</div>
+      </div>
+      <div style={{display:'flex',gap:8}}>
+        <button className="btn btn-ghost" onClick={csv} disabled={!R||!!R.error||rows.length===0}>⬇ CSV</button>
+        <button className="btn btn-ghost" onClick={onBack}>← Back to stock</button>
+      </div>
+    </div>
+
+    {err&&<Alert type="red" icon="⚠" title="Could not load the projection data" sub={err}/>}
+
+    <div className="card" style={{marginBottom:16}}>
+      <div className="form-grid">
+        <Field label="Learn the usage pace from the last">
+          <select className="form-input" value={lookback} onChange={e=>setLookback(Number(e.target.value))}>
+            <option value={30}>30 days</option><option value={60}>60 days</option><option value={90}>90 days</option>
+          </select>
+        </Field>
+        <Field label="Wheat from pending lifting orders can be milled">
+          <select className="form-input" value={liftMode} onChange={e=>setLiftMode(e.target.value)}>
+            <option value="nextmonth">From the 1st of the month after its deadline</option>
+            <option value="deadline">From its lifting deadline</option>
+            <option value="none">Ignore lifting orders (stock only)</option>
+          </select>
+        </Field>
+        <Field label="Supplier lead time (days)"><input type="number" min="0" className="form-input" value={lead} onChange={e=>setLead(e.target.value)}/></Field>
+        <Field label="When ordering, cover this many days"><input type="number" min="0" className="form-input" value={cover} onChange={e=>setCover(e.target.value)}/></Field>
+      </div>
+      <label style={{display:'flex',alignItems:'center',gap:8,fontSize:13,marginTop:12}}>
+        <input type="checkbox" checked={wheatLimit} onChange={e=>setWheatLimit(e.target.checked)}/> Stop production in the forecast when a scheme's wheat runs out
+      </label>
+      <details style={{marginTop:10}}>
+        <summary style={{cursor:'pointer',fontSize:12,color:'var(--blue)'}}>How this projection is worked out</summary>
+        <div className="dim" style={{fontSize:12,marginTop:8,maxWidth:900,lineHeight:1.7}}>
+          <div>1. <strong>Production pace</strong>: bags per product from the production log over the chosen days (the last 14 days count double), with the weekdays the mill normally runs.</div>
+          <div>2. <strong>Production-linked items</strong> (packing, bags): future production × your packing rules (per bag / per packet). Manual issues are added on top at their usual rate.</div>
+          <div>3. <strong>Pending work orders</strong>: per scheme, pending bags minus finished stock must still be produced. Production runs at the usual pace until that backlog is cleared, then continues at the historical rate (new work orders assumed to keep arriving). Products with no work orders use the usual pace only.</div>
+          <div>4. <strong>Wheat</strong>: each scheme can only produce while it has wheat. Pending lifting orders add wheat when they become usable (see the selector). If wheat runs out first, production in the forecast stops, so materials last longer — shown as a warning.</div>
+          <div>5. <strong>Other items</strong> (spares, oils, chemicals): usage trend from manual issues. Approved shutdowns stop production on their dates.</div>
+          <div>6. <strong>Range</strong> (earliest–latest) comes from how steady the weekly usage has been. No new receipts are assumed, so each date is "when it runs out if nothing more arrives".</div>
+        </div>
+      </details>
+    </div>
+
+    {R&&R.error&&<Alert type="red" icon="⚠" title="The projection hit an unexpected error" sub={R.error}/>}
+
+    {R&&!R.error&&(()=>{
+      const all=R.items.filter(r=>r.usage);
+      const crit=all.filter(r=>r.status==='crit').length;
+      const w7=all.filter(r=>r.daysTo!==null&&r.daysTo<=7).length;
+      const w30=all.filter(r=>r.daysTo!==null&&r.daysTo<=30).length;
+      const lowMin=R.items.filter(r=>r.minq>0&&r.stock<=r.minq).length;
+      const woShort=R.items.filter(r=>r.woNeed!==null&&r.woNeed>r.stock+1e-6).length;
+      return(<>
+        {R.warn.map((w,i)=><Alert key={i} type={w.t} icon={w.t==='red'?'✕':'⚠'} title={w.x}/>)}
+
+        <div className="stat-grid">
+          <StatCard label="Need action now" value={crit} sub="order now / short / empty" col={crit>0?'var(--red)':'var(--green)'}/>
+          <StatCard label="Run out within 7 days" value={w7} col={w7>0?'var(--red)':'var(--green)'}/>
+          <StatCard label="Run out within 30 days" value={w30} col={w30>0?'var(--amber)':'var(--green)'}/>
+          <StatCard label="At / below minimum" value={lowMin} col={lowMin>0?'var(--amber)':'var(--green)'}/>
+          <StatCard label="Short for work orders" value={woShort} col={woShort>0?'var(--red)':'var(--green)'}/>
+        </div>
+
+        {R.woRows.length>0&&(<div style={{marginBottom:24}}>
+          <div className="section-label">Pending work orders — can production deliver them in time?</div>
+          <RTable head={['Work order','Product','Pending bags','Needs production','Deadline','Production done by','Verdict']} empty="No pending work orders."
+            rows={R.woRows.map(w=>[<strong>{w.no}</strong>,w.pname,fmt(Math.ceil(w.bags)),w.need>0.5?fmt(Math.ceil(w.need))+' bags (running total)':'—',w.deadline||'—',w.eta?spShort(w.eta):'—',<span style={{color:w.col,fontWeight:700,whiteSpace:'normal'}}>{w.v}</span>])}/>
+          <div className="dim" style={{fontSize:12,marginTop:6}}>Work orders are served in deadline order. Finished stock of the product is used first; "running total" adds the earlier work orders of the same scheme.</div>
+        </div>)}
+
+        {R.wheatRows.length>0&&(<div style={{marginBottom:24}}>
+          <div className="section-label">Wheat by scheme — does it last for the production?</div>
+          <RTable head={['Scheme','Stock (MT)','Use / day (MT)','Cover (days)','Pending lifting (MT)','Usable from','Needed for pending work orders (MT)','Production stops (stock only)','Production stops (with lifting)']} empty="No wheat data."
+            rows={R.wheatRows.map(w=>[<strong>{w.s}</strong>,repMt(w.stock),repMt(w.perDay),w.cover===null?'—':w.cover.toFixed(1),repMt(w.pend),w.arrive?spShort(w.arrive):'—',<span style={{color:w.woNeed>w.stock+w.pend?'var(--red)':'inherit'}}>{repMt(w.woNeed)}</span>,w.outWithout?<span style={{color:'var(--red)',fontWeight:700}}>{spShort(w.outWithout)}</span>:'not within 6 months',w.outWith?<span style={{color:'var(--red)',fontWeight:700}}>{spShort(w.outWith)}</span>:'not within 6 months'])}/>
+          {R.liftRows.length>0&&<div className="dim" style={{fontSize:12,marginTop:6}}>Lifting orders counted: {R.liftRows.map(l=>`${l.no} (${l.scheme}) ${repMt(l.bal)} MT${l.deadline?`, deadline ${l.deadline}`:''}`).join(' · ')}</div>}
+        </div>)}
+
+        <div style={{display:'flex',gap:6,flexWrap:'wrap',alignItems:'center',marginBottom:12}}>
+          {cats.map(c=><button key={c} className={`btn btn-sm ${cat===c?'btn-amber':'btn-ghost'}`} onClick={()=>setCat(c)}>{c}</button>)}
+          <input style={{width:200,marginLeft:'auto'}} placeholder="Search item…" value={search} onChange={e=>setSearch(e.target.value)}/>
+          <label style={{display:'flex',alignItems:'center',gap:6,fontSize:12}}><input type="checkbox" checked={onlyRisk} onChange={e=>setOnlyRisk(e.target.checked)}/> Only items needing attention</label>
+        </div>
+
+        <TableWrap><table>
+          <thead><tr><th>Item</th><th style={{textAlign:'right'}}>Stock</th><th style={{textAlign:'right'}}>Used / day</th><th style={{textAlign:'right'}}>Trend cover</th><th style={{textAlign:'right'}}>Projected cover</th><th>Runs out</th><th>Pending work orders</th><th>Order</th><th>Status</th><th></th></tr></thead>
+          <tbody>
+            {rows.length===0&&<tr><td colSpan={10}><Empty msg="No items match."/></td></tr>}
+            {rows.map(r=>{
+              const isOpen=open===r.id;
+              const left=r.woNeed!==null?r.stock-r.woNeed:null;
+              const ch=isOpen?spChart(r,R.M):null;
+              return(<React.Fragment key={r.id}>
+                <tr style={{cursor:'pointer'}} onClick={()=>setOpen(isOpen?null:r.id)}>
+                  <td><strong>{r.it.item_name}</strong><div className="dim" style={{fontSize:11}}>{r.it.category}{r.it.sub_category?` · ${r.it.sub_category}`:''}</div></td>
+                  <td className="mono" style={{textAlign:'right',fontWeight:700,color:colOf[r.status]}}>{num(r.stock,r.unit)}</td>
+                  <td className="mono" style={{textAlign:'right'}}>{r.usage?num(r.trendRate):'—'}{r.usage&&<div className="dim" style={{fontSize:10}}>next 30d: {num(r.fc30)}</div>}</td>
+                  <td className="mono" style={{textAlign:'right'}}>{r.trendCover===null?'—':spDur(r.trendCover)}</td>
+                  <td className="mono" style={{textAlign:'right',fontWeight:700,color:colOf[r.status]}}>{!r.usage?'—':r.daysTo===null?`${SP_DAYS}+ days`:spDur(r.daysTo)}{r.usage&&r.daysTo!==null&&<div className="dim" style={{fontSize:10,fontWeight:400}}>{spShort(r.earliest)} – {r.latest?spShort(r.latest):'later'}</div>}</td>
+                  <td className="mono">{r.runDate?spShort(r.runDate):'—'}{r.minDate&&r.minDate!==r.runDate&&<div className="dim" style={{fontSize:10}}>min alert: {r.minDate===today?'now':spShort(r.minDate)}</div>}</td>
+                  <td style={{fontSize:12,whiteSpace:'normal'}}>{r.woNeed===null?<span className="dim">—</span>:<><div>needs {num(r.woNeed,r.unit)}</div><div style={{color:left>=0?'var(--green)':'var(--red)',fontWeight:600}}>{left>=0?`${num(left,r.unit)} left after`:`short by ${num(-left,r.unit)}`}</div></>}</td>
+                  <td style={{fontSize:12,whiteSpace:'normal'}}>{r.orderBy?(r.orderBy<=today?<strong style={{color:'var(--red)'}}>NOW</strong>:<span>by {spShort(r.orderBy)}</span>):'—'}{r.need>0&&r.usage&&<div className="dim" style={{fontSize:10}}>≈ {qtyFmt(Math.ceil(r.need))} {r.unit}</div>}</td>
+                  <td style={{whiteSpace:'normal'}}><span className={`badge ${badgeOf[r.status]}`}>{r.label}</span>{r.wstops.length>0&&<div style={{fontSize:10,color:'var(--amber)',marginTop:2}}>⚠ {r.wstops[0].s} production stops ~{spShort(r.wstops[0].d)} (wheat)</div>}</td>
+                  <td className="dim">{isOpen?'▴':'▾'}</td>
+                </tr>
+                {isOpen&&<tr><td colSpan={10} style={{background:'var(--surface2)'}}>
+                  <div style={{padding:'8px 4px'}}>
+                    <div className="section-label">Projected stock — {r.it.item_name} ({r.unit})</div>
+                    <AnChart vals={ch.vals} labels={ch.labels} s2={ch.s2} lo={ch.lo} hi={ch.hi} col="var(--blue)"
+                      hLines={r.minq>0?[{y:r.minq,label:'minimum',col:'var(--amber)'}]:[]} fmtY={(q)=>qtyFmt(Number(q.toFixed(1)))}/>
+                    <div className="dim" style={{fontSize:12,marginTop:4}}>Solid line = projected stock (production, work orders, wheat and manual issues). Shaded band = likely range ({Math.round(r.spread*100)}% either way — confidence {r.conf}). Dashed line = simple trend (history only).</div>
+                    <div className="two-col" style={{marginTop:14,alignItems:'start'}}>
+                      <div>
+                        <div className="form-label" style={{marginBottom:6}}>What drives its use</div>
+                        {r.drivers.length===0&&<div className="dim" style={{fontSize:13}}>Not linked to production. Usage comes from manual issues only ({num(r.manRate,r.unit)} per day over the last {lookback} days).</div>}
+                        {r.drivers.length>0&&<RTable head={['Product','Per bag / unit','Expected bags / day','Item use / day','Work-order backlog (bags)']} rows={r.drivers.map(d=>[<strong>{d.name}</strong>,qtyFmt(Number(d.per.toFixed(4))),num(d.bags30),num(d.use30),d.backlog===null?'—':fmt(Math.ceil(d.backlog))])}/>}
+                        {r.drivers.length>0&&<div className="dim" style={{fontSize:12,marginTop:6}}>Manual issues on top: {num(r.manRate,r.unit)} / day.</div>}
+                      </div>
+                      <div style={{fontSize:13,lineHeight:1.8}}>
+                        <div className="form-label" style={{marginBottom:6}}>Summary</div>
+                        <div>History: <strong>{num(r.trendRate,r.unit)}</strong> / day · forecast next 30 days: <strong>{num(r.fc30,r.unit)}</strong> / day</div>
+                        <div>Runs out: <strong>{r.runDate?spShort(r.runDate):`not within ${SP_DAYS} days`}</strong>{r.runDate&&<span className="dim"> (range {spShort(r.earliest)} – {r.latest?spShort(r.latest):'later'})</span>}</div>
+                        {r.minq>0&&<div>Minimum alert level {num(r.minq,r.unit)}: {r.stock<=r.minq?<strong style={{color:'var(--red)'}}>already reached</strong>:<strong>{r.minDate?spShort(r.minDate):'not within 6 months'}</strong>}</div>}
+                        <div>Order by: <strong>{r.orderBy?(r.orderBy<=today?'now':spShort(r.orderBy)):'—'}</strong> (lead time {lead} days){r.need>0&&<span> · to cover {cover} days after that, order about <strong>{qtyFmt(Math.ceil(r.need))} {r.unit}</strong></span>}</div>
+                        {r.woNeed!==null&&<div>Pending work orders need <strong>{num(r.woNeed,r.unit)}</strong> of this item → {r.stock-r.woNeed>=0?<span style={{color:'var(--green)'}}>{num(r.stock-r.woNeed,r.unit)} left over</span>:<span style={{color:'var(--red)'}}>short by {num(r.woNeed-r.stock,r.unit)}</span>}</div>}
+                        {r.wstops.length>0&&<div style={{color:'var(--amber)'}}>⚠ Production of {r.wstops[0].s} stops around {spShort(r.wstops[0].d)} because wheat runs out, so this item is not used after that unless more wheat is lifted.</div>}
+                      </div>
+                    </div>
+                  </div>
+                </td></tr>}
+              </React.Fragment>);
+            })}
+          </tbody>
+        </table></TableWrap>
+        <div className="dim" style={{fontSize:12,marginTop:10,maxWidth:900}}>Dates assume no new stock is received. "Trend cover" is the simple stock ÷ past daily use; "Projected cover" also uses production, pending work orders, wheat and shutdowns. Click a row for its graph and drivers.</div>
+      </>);
+    })()}
+  </div>);
+}
+
+// ══════════════════════════════════════════════════════════
 // STORE & MATERIALS
 // ══════════════════════════════════════════════════════════
 function Store(){
@@ -5372,6 +5870,7 @@ function Store(){
   if(loading) return <Loading/>;
   if(view==='usage') return <StoreUsage items={items} onBack={()=>setView('stock')}/>;
   if(view==='movement') return <StoreMovements items={items} onBack={()=>setView('stock')}/>;
+  if(view==='projection') return <StoreProjection items={items} onBack={()=>setView('stock')}/>;
 
   const cats=['All',...CATS];
   const showCats=filterCat==='All'?CATS.filter(c=>items.some(x=>x.category===c)):[filterCat];
@@ -5419,6 +5918,7 @@ function Store(){
       <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
         <button className="btn btn-blue" onClick={()=>setView('usage')}>📊 Usage analysis</button>
         <button className="btn btn-blue" onClick={()=>setView('movement')}>🔁 In / out movement</button>
+                <button className="btn btn-blue" onClick={()=>setView('projection')}>🔮 Projection</button>
         {canOrg&&filterCat!=='All'&&<button className="btn btn-ghost" onClick={()=>addSub(filterCat)}>+ Sub-category</button>}
         {ax('store','add_item')&&<button className="btn btn-amber" onClick={startAdd}>+ Add item</button>}
       </div>
