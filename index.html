@@ -15656,7 +15656,7 @@ function DirectorPrivacySettings(){
 // JOB LOCK — block people with badly overdue jobs, 24h access by Director
 // ══════════════════════════════════════════════════════════
 const JL_KEY='job_lock_settings';
-const JL_DEFAULTS={enabled:true,days_overdue:7,grant_hours:24,exempt_ids:[]};
+const JL_DEFAULTS={enabled:true,days_overdue:7,grant_hours:24,max_request_days:30,exempt_ids:[]};
 async function loadJobLockSettings(){
   const {data}=await sb.from('erp_settings').select('value').eq('key',JL_KEY).maybeSingle();
   let saved={}; try{ saved=data&&data.value?JSON.parse(data.value):{}; }catch(e){ saved={}; }
@@ -15665,18 +15665,22 @@ async function loadJobLockSettings(){
 
 function JobLockScreen({lock,user,access,name,onChanged}){
   const [reason,setReason]=useState('');
+  const [days,setDays]=useState('');
   const [busy,setBusy]=useState(false);
   const req=lock.req;
   const pending=!!req&&req.status==='pending';
   const send=async()=>{
+    const maxD=Number(lock.S.max_request_days)||30;
+    const nd=Number(days);
+    if(!Number.isInteger(nd)||nd<1||nd>maxD) return alert(`Enter the number of days you need as a whole number from 1 to ${maxD}.`);
     if(reason.trim().length<10) return alert('Please explain in a few words why these jobs are late (at least 10 characters).');
     setBusy(true);
     const snap=lock.jobs.map(j=>({title:j.title,deadline:j.deadline,days:-daysUntil(j.deadline)}));
-    const {error}=await sb.from('job_lock_requests').insert({employee_id:String(access.employee_id),employee_name:name||null,user_email:user.email,reason:reason.trim(),jobs:snap,status:'pending'});
+    const {error}=await sb.from('job_lock_requests').insert({employee_id:String(access.employee_id),employee_name:name||null,user_email:user.email,reason:reason.trim(),requested_days:nd,jobs:snap,status:'pending'});
     setBusy(false);
     if(error){ if(error.code==='23505'){ onChanged(); return; } return alert(error.message+' — have you run the SQL for job lock?'); }
-    logActivity('Job Lock','create',`Access requested — ${lock.jobs.length} overdue job(s): ${reason.trim()}`);
-    setReason(''); onChanged();
+    logActivity('Job Lock','create',`Extension requested (${nd} day${nd===1?'':'s'}) — ${lock.jobs.length} overdue job(s): ${reason.trim()}`);
+    setReason(''); setDays(''); onChanged();
   };
   return(<div className="login-wrap"><div className="login-card" style={{width:'100%',maxWidth:560}}>
     <div style={{fontSize:40,textAlign:'center'}}>🔒</div>
@@ -15695,16 +15699,21 @@ function JobLockScreen({lock,user,access,name,onChanged}){
     {pending?(
       <div style={{padding:'12px 14px',borderRadius:8,background:'color-mix(in srgb, var(--amber) 12%, transparent)',border:'1px solid color-mix(in srgb, var(--amber) 30%, transparent)',fontSize:13}}>
         ⏳ Your request was sent on {new Date(req.requested_at).toLocaleString('en-IN')}. Waiting for the Director. This screen opens automatically once access is granted.
-        <div className="dim" style={{marginTop:6,fontSize:12}}>Your reason: {req.reason}</div>
+        <div className="dim" style={{marginTop:6,fontSize:12}}>You asked for: {req.requested_days?`${req.requested_days} day${req.requested_days===1?'':'s'}`:'—'}</div>
+        <div className="dim" style={{marginTop:4,fontSize:12}}>Your reason: {req.reason}</div>
       </div>
     ):(<>
       {req&&req.status==='rejected'&&<div style={{padding:'10px 12px',marginBottom:10,borderRadius:6,fontSize:12,background:'color-mix(in srgb, var(--red) 10%, transparent)',border:'1px solid color-mix(in srgb, var(--red) 25%, transparent)'}}>❌ Your last request was not approved{req.decision_note?`: ${req.decision_note}`:'.'}</div>}
       {req&&req.status==='revoked'&&<div style={{padding:'10px 12px',marginBottom:10,borderRadius:6,fontSize:12,background:'color-mix(in srgb, var(--red) 10%, transparent)',border:'1px solid color-mix(in srgb, var(--red) 25%, transparent)'}}>Your temporary access was withdrawn by the Director.</div>}
       {req&&req.status==='approved'&&<div style={{padding:'10px 12px',marginBottom:10,borderRadius:6,fontSize:12,background:'var(--surface2)',border:'1px solid var(--border)'}}>Your previous temporary access has ended and the jobs are still overdue.</div>}
-      <Field label={`Why are these jobs late? (needed to request ${lock.S.grant_hours}-hour access)`}>
+      <Field label={`How many days do you need to finish these jobs? (1 to ${Number(lock.S.max_request_days)||30})`}>
+        <input type="number" min="1" max={Number(lock.S.max_request_days)||30} className="form-input" value={days} onChange={e=>setDays(e.target.value)} placeholder="e.g. 3"/>
+      </Field>
+      <div style={{height:10}}/>
+      <Field label="Why are these jobs late? (at least 10 characters)">
         <textarea className="form-input" rows={3} value={reason} onChange={e=>setReason(e.target.value)} placeholder="Explain the delay and when you will finish…"/>
       </Field>
-      <button className="btn btn-amber" style={{width:'100%',marginTop:12,padding:'10px'}} onClick={send} disabled={busy}>{busy?'Sending…':`Request ${lock.S.grant_hours}-hour access`}</button>
+      <button className="btn btn-amber" style={{width:'100%',marginTop:12,padding:'10px'}} onClick={send} disabled={busy}>{busy?'Sending…':'Request extension'}</button>
     </>)}
 
     <div style={{display:'flex',gap:8,marginTop:14}}>
@@ -15754,16 +15763,20 @@ function LockRequests({userEmail,onChanged}){
   const pending=reqs.filter(r=>r.status==='pending');
   const grants=reqs.filter(active);
   const done=()=>{ load(); if(onChanged) onChanged(); };
-  const askHours=()=>{
-    const v=prompt('Allow access for how many hours?',String(S.grant_hours||24));
+  const grantText=(r)=>{ if(!r.expires_at||!r.decided_at) return '—'; const h=Math.round((new Date(r.expires_at)-new Date(r.decided_at))/3600000); return h%24===0?`${h/24} day${h===24?'':'s'}`:`${h} hours`; };
+  const askHours=(defDays,info)=>{
+    const v=prompt((info?info+'\n\n':'')+'How much access do you want to give?\nType days (example: 3) or hours (example: 12h).',String(defDays||1));
     if(v===null) return null;
-    const h=Number(v);
-    if(!Number.isInteger(h)||h<1||h>720){ alert('Enter a whole number of hours between 1 and 720.'); return null; }
-    return h;
+    const t=String(v).trim().toLowerCase();
+    const isH=t.endsWith('h');
+    const n=Number(isH?t.slice(0,-1):t.replace(/d$/,''));
+    const h=isH?n:n*24;
+    if(!(n>0)||h<1||h>7200){ alert('Enter a number like 3 (days) or 12h (hours). Minimum 1 hour, maximum 300 days.'); return null; }
+    return Math.round(h);
   };
 
   const approve=async(r)=>{
-    const h=askHours(); if(!h) return;
+    const h=askHours(r.requested_days||1,`${r.employee_name||nameOf(r.employee_id)} asked for ${r.requested_days?r.requested_days+' day'+(r.requested_days===1?'':'s'):'access'}.\nReason: ${r.reason}`); if(!h) return;
     setBusy(true);
     const {data,error}=await sb.from('job_lock_requests').update({status:'approved',decided_by:userEmail,decided_at:new Date().toISOString(),expires_at:new Date(Date.now()+h*3600000).toISOString(),decision_note:null}).eq('id',r.id).eq('status','pending').select();
     setBusy(false);
@@ -15795,7 +15808,7 @@ function LockRequests({userEmail,onChanged}){
   const grantNow=async(row)=>{
     const u=au.find(x=>String(x.employee_id)===String(row.id));
     if(!u) return alert('This employee has no login linked in the HR portal (Users tab), so they cannot use the app anyway.');
-    const h=askHours(); if(!h) return;
+    const h=askHours(Math.max(1,Math.round((Number(S.grant_hours)||24)/24)),`Giving ${nameOf(row.id)} direct access.`); if(!h) return;
     setBusy(true);
     const nowIso=new Date().toISOString();
     const {error}=await sb.from('job_lock_requests').insert({employee_id:String(row.id),employee_name:nameOf(row.id),user_email:u.email,reason:'Granted directly by the Director',jobs:row.jobs.map(j=>({title:j.title,deadline:j.deadline,days:-daysUntil(j.deadline)})),status:'approved',decided_by:userEmail,decided_at:nowIso,expires_at:new Date(Date.now()+h*3600000).toISOString()});
@@ -15808,7 +15821,9 @@ function LockRequests({userEmail,onChanged}){
     const d=Number(S.days_overdue), h=Number(S.grant_hours);
     if(!Number.isInteger(d)||d<1||d>365) return alert('Days overdue must be a whole number from 1 to 365.');
     if(!Number.isInteger(h)||h<1||h>720) return alert('Grant hours must be a whole number from 1 to 720.');
-    const clean={...S,days_overdue:d,grant_hours:h,exempt_ids:(S.exempt_ids||[]).map(String)};
+    const mx=Number(S.max_request_days);
+    if(!Number.isInteger(mx)||mx<1||mx>365) return alert('The most days an employee can ask for must be a whole number from 1 to 365.');
+    const clean={...S,days_overdue:d,grant_hours:h,max_request_days:mx,exempt_ids:(S.exempt_ids||[]).map(String)};
     setBusy(true);
     const {error}=await sb.from('erp_settings').upsert({key:JL_KEY,value:JSON.stringify(clean)},{onConflict:'key'});
     setBusy(false);
@@ -15832,7 +15847,8 @@ function LockRequests({userEmail,onChanged}){
       </label>
       <div className="form-grid">
         <Field label="Lock when a job is overdue by (days)"><input type="number" min="1" className="form-input" value={S.days_overdue} onChange={e=>s('days_overdue',e.target.value)}/></Field>
-        <Field label="Default access when approved (hours)"><input type="number" min="1" className="form-input" value={S.grant_hours} onChange={e=>s('grant_hours',e.target.value)}/></Field>
+        <Field label="Default access when you unlock someone directly (hours)"><input type="number" min="1" className="form-input" value={S.grant_hours} onChange={e=>s('grant_hours',e.target.value)}/></Field>
+        <Field label="Most days an employee can ask for"><input type="number" min="1" className="form-input" value={S.max_request_days} onChange={e=>s('max_request_days',e.target.value)}/></Field>
         <Field label="Never lock these people (Ctrl/Cmd-click to pick several)">
           <select multiple size={5} className="form-input" value={(S.exempt_ids||[]).map(String)} onChange={e=>s('exempt_ids',Array.from(e.target.selectedOptions).map(o=>o.value))}>
             {activeEmps.map(e=><option key={e.id} value={String(e.id)}>{empLabel(e)}</option>)}
@@ -15848,7 +15864,8 @@ function LockRequests({userEmail,onChanged}){
     {pending.map(r=>(<div key={r.id} className="card" style={{marginBottom:12,borderLeft:'4px solid var(--amber)'}}>
       <div style={{fontSize:15,fontWeight:600}}>🔓 {r.employee_name||nameOf(r.employee_id)}</div>
       <div className="dim" style={{fontSize:12,marginTop:2}}>Requested {fmtDT(r.requested_at)} · {r.user_email}</div>
-      <div style={{fontSize:13,marginTop:8,whiteSpace:'pre-wrap'}}><strong>Reason:</strong> {r.reason}</div>
+      <div style={{fontSize:14,marginTop:8,fontWeight:600,color:'var(--amber)'}}>Asked for: {r.requested_days?`${r.requested_days} day${r.requested_days===1?'':'s'}`:'not specified'}</div>
+      <div style={{fontSize:13,marginTop:4,whiteSpace:'pre-wrap'}}><strong>Reason:</strong> {r.reason}</div>
       <div style={{marginTop:8,fontSize:12}}>
         {(r.jobs||[]).map((j,i)=><div key={i}>• {j.title} — <span style={{color:'var(--red)'}}>overdue {j.days} day{j.days===1?'':'s'}</span> (deadline {j.deadline})</div>)}
       </div>
@@ -15860,13 +15877,14 @@ function LockRequests({userEmail,onChanged}){
 
     <div className="section-label" style={{marginTop:24}}>Access running now ({grants.length})</div>
     <TableWrap><table>
-      <thead><tr><th>Employee</th><th>Granted by</th><th>Access until</th><th></th></tr></thead>
+      <thead><tr><th>Employee</th><th>Granted by</th><th>Access until</th><th>Asked / given</th><th></th></tr></thead>
       <tbody>
-        {grants.length===0&&<tr><td colSpan={4}><Empty msg="No temporary access is running."/></td></tr>}
+        {grants.length===0&&<tr><td colSpan={5}><Empty msg="No temporary access is running."/></td></tr>}
         {grants.map(r=>(<tr key={r.id}>
           <td><strong>{r.employee_name||nameOf(r.employee_id)}</strong></td>
           <td className="dim">{r.decided_by||'—'}</td>
           <td className="mono">{fmtDT(r.expires_at)}</td>
+          <td className="dim" style={{fontSize:12}}>{r.requested_days?`Asked ${r.requested_days} day${r.requested_days===1?'':'s'}`:'—'} · Given {grantText(r)}</td>
           <td><button className="btn btn-red btn-sm" onClick={()=>revoke(r)} disabled={busy}>Revoke</button></td>
         </tr>))}
       </tbody>
@@ -15887,9 +15905,9 @@ function LockRequests({userEmail,onChanged}){
 
     <div className="section-label" style={{marginTop:24}}>History</div>
     <TableWrap><table>
-      <thead><tr><th>Requested</th><th>Employee</th><th>Reason</th><th>Status</th><th>Decided by</th><th>Access until</th></tr></thead>
+      <thead><tr><th>Requested</th><th>Employee</th><th>Reason</th><th>Status</th><th>Decided by</th><th>Access until</th><th>Asked / given</th></tr></thead>
       <tbody>
-        {reqs.length===0&&<tr><td colSpan={6}><Empty msg="No requests yet."/></td></tr>}
+        {reqs.length===0&&<tr><td colSpan={7}><Empty msg="No requests yet."/></td></tr>}
         {reqs.map(r=>{ const st=r.status==='approved'&&!active(r)?'expired':r.status; return(<tr key={r.id}>
           <td className="mono dim">{fmtDT(r.requested_at)}</td>
           <td><strong>{r.employee_name||nameOf(r.employee_id)}</strong></td>
@@ -15897,6 +15915,7 @@ function LockRequests({userEmail,onChanged}){
           <td><span className={`badge ${st==='approved'?'badge-green':st==='pending'?'badge-amber':st==='rejected'||st==='revoked'?'badge-red':'badge-muted'}`}>{st}</span></td>
           <td className="dim" style={{fontSize:12}}>{r.decided_by||'—'}</td>
           <td className="mono dim">{r.expires_at?fmtDT(r.expires_at):'—'}</td>
+          <td className="dim" style={{fontSize:12}}>{r.requested_days?`Asked ${r.requested_days}d`:'—'}{r.status==='approved'?` · Given ${grantText(r)}`:''}</td>
         </tr>); })}
       </tbody>
     </table></TableWrap>
