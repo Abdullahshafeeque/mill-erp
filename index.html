@@ -5726,7 +5726,7 @@ function Store(){
     });
     return Object.values(by).filter(o=>o.perBag>0).map(o=>{
       const bags=Math.max(0,Number(item.qty)||0)/o.perBag;
-      const inPackets=o.p.packing_type!=='loose'&&o.ppb>1&&(o.byPacket||String(item.unit).trim().toLowerCase()==='kg');
+      const inPackets=o.p.packing_type!=='loose'&&o.ppb>1;
       return {id:o.p.id,name:o.p.product_name,inPackets,packets:Math.floor(bags*o.ppb+1e-6),bags:Math.floor(bags+1e-6)};
     });
   };
@@ -5915,9 +5915,10 @@ function Store(){
         {showYield&&item.category==='Packaging'&&(()=>{
           const list=yieldOf(item);
           if(list.length===0) return <span className="dim" style={{fontSize:11,marginLeft:10}}>no packing rule</span>;
-          return list.map(y=>(
+          const isKg=String(item.unit).trim().toLowerCase()==='kg';
+          return list.filter(y=>y.inPackets||isKg).map(y=>(
             <span key={y.id} className="badge badge-blue" style={{marginLeft:8}} title={y.name}>
-              ≈ {y.inPackets?`${fmt(y.packets)} packets (${fmt(y.bags)} bags)`:`${fmt(y.bags)} bags`}{list.length>1?` · ${y.name}`:''}
+              ≈ {y.inPackets?`${fmt(y.packets)} packets`:`${fmt(y.bags)} bags`}{y.inPackets&&isKg?` (${fmt(y.bags)} bags)`:''}{list.length>1?` · ${y.name}`:''}
             </span>
           ));
         })()}
