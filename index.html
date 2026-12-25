@@ -5730,6 +5730,66 @@ function Store(){
       return {id:o.p.id,name:o.p.product_name,inPackets,packets:Math.floor(bags*o.ppb+1e-6),bags:Math.floor(bags+1e-6)};
     });
   };
+    const [showNeed,setShowNeed]=useState(false);
+  const [needData,setNeedData]=useState(null);
+  const [needErr,setNeedErr]=useState('');
+
+  // Left to produce per scheme product = pending work order packets − finished stock
+  useEffect(()=>{
+    if(!showNeed) return;
+    let cancelled=false;
+    setNeedData(null); setNeedErr('');
+    (async()=>{
+      try{
+        const [wos,prods,cs,sent,rets,S]=await Promise.all([
+          fetchAllRows((a,b)=>sb.from('work_orders').select('*').order('id').range(a,b)),
+          sb.from('product_master').select('*').eq('is_raw_material',false).eq('is_active',true).order('product_name').then(repMust),
+          sb.from('current_stock').select('*').then(repMust),
+          fetchAllRows((a,b)=>sb.from('supplyco_dispatches').select('id,work_order_id,qty_bags').not('work_order_id','is',null).order('id').range(a,b)),
+          fetchAllRows((a,b)=>sb.from('product_returns').select('id,work_order_id,qty_bags').not('work_order_id','is',null).order('id').range(a,b)),
+          loadWoaSettings(),
+        ]);
+        const net={};
+        sent.forEach(x=>{ const k=String(x.work_order_id); net[k]=(net[k]||0)+Number(x.qty_bags); });
+        rets.forEach(x=>{ const k=String(x.work_order_id); net[k]=(net[k]||0)-Number(x.qty_bags); });
+        const supply=prods.filter(p=>p.available_for_supplyco_dispatch!==false);
+        const pend={};
+        wos.forEach(w=>{
+          const sch=String(w.scheme||'').toUpperCase();
+          const p=sch&&supply.find(x=>x.product_name.toUpperCase().includes(sch));
+          const total=Number(w.total_pkts)||0;
+          if(!p||total<=0) return;
+          const left=Math.max(0,total-(net[String(w.id)]||0)*(Number(p.packets_per_bag)||1));
+          if(left<=total*(Number(S.tolerance_pct)||0)/100) return;
+          pend[p.id]=(pend[p.id]||0)+left;
+        });
+        const out={};
+        supply.filter(p=>wos.some(w=>w.scheme&&p.product_name.toUpperCase().includes(String(w.scheme).toUpperCase()))).forEach(p=>{
+          const ppb=Number(p.packets_per_bag)||1;
+          const row=cs.find(r=>String(r.product_id)===String(p.id));
+          const stockPkts=Math.max(0,Number(row?.qty_bags)||0)*ppb;
+          const bags=Math.ceil(Math.max(0,(pend[p.id]||0)-stockPkts)/ppb-1e-6);
+          out[String(p.id)]={name:p.product_name,ppb,pending:pend[p.id]||0,bags};
+        });
+        if(!cancelled) setNeedData(out);
+      }catch(e){ if(!cancelled) setNeedErr(e.message||String(e)); }
+    })();
+    return ()=>{cancelled=true;};
+  },[showNeed]);
+
+  // Packing material needed for what is still to be produced
+  const needOf=(item)=>{
+    const by={};
+    packRules.filter(r=>String(r.store_item_id)===String(item.id)).forEach(r=>{
+      const n=needData&&needData[String(r.product_id)];
+      if(!n) return;
+      const o=by[r.product_id]=by[r.product_id]||{...n,id:r.product_id,perBag:0};
+      o.perBag+=Number(r.qty_per_unit)*(r.basis==='packet'?n.ppb:1);
+    });
+    const list=Object.values(by);
+    const needed=r3(list.reduce((s,o)=>s+o.bags*o.perBag,0));
+    return {list,needed,balance:r3((Number(item.qty)||0)-needed)};
+  };
   const blank={item_name:'',category:'Packaging',sub_category:'',unit:'Nos',qty:0,min_qty:0,notes:''};
   const [form,setForm]=useState(blank);
   const f=(k,v)=>setForm(p=>({...p,[k]:v}));
@@ -5922,6 +5982,23 @@ function Store(){
             </span>
           ));
         })()}
+                {showNeed&&needData&&item.category==='Packaging'&&(()=>{
+          const n=needOf(item);
+          if(n.list.length===0) return null;
+          return(<div style={{fontSize:12,marginTop:4}}>
+            {n.list.map(o=>(
+              <div key={o.id}>
+                {o.bags>0
+                  ?<>To produce: <strong>{fmt(o.bags*o.ppb)} packets</strong> ({fmt(o.bags)} bags)</>
+                  :<span className="dim">{o.pending>0?'Finished stock covers the pending work orders':'No pending work orders'}</span>}
+                {n.list.length>1&&<span className="dim"> · {o.name}</span>}
+              </div>
+            ))}
+            {n.needed>0&&<div style={{fontWeight:600,color:n.balance>=0?'var(--green)':'var(--red)'}}>
+              Needs {qtyFmt(n.needed)} {item.unit} · {n.balance>=0?`${qtyFmt(n.balance)} ${item.unit} spare`:`SHORT by ${qtyFmt(-n.balance)} ${item.unit}`}
+            </div>}
+          </div>);
+        })()}
       </td>
       <td><span className="badge" style={{background:col+'20',color:col}}>{st}</span></td>
       <td>
@@ -5993,6 +6070,14 @@ function Store(){
         Show how many packets / bags can be made from packaging stock
       </label>
     )}
+        {(filterCat==='All'||filterCat==='Packaging')&&(
+      <label style={{display:'flex',alignItems:'center',gap:8,fontSize:13,marginBottom:14,cursor:'pointer',width:'fit-content'}}>
+        <input type="checkbox" checked={showNeed} onChange={e=>setShowNeed(e.target.checked)}/>
+        Show quantity still to be produced for pending work orders
+      </label>
+    )}
+    {showNeed&&needErr&&<Alert type="red" icon="⚠" title="Could not load work order balance" sub={needErr}/>}
+    {showNeed&&!needData&&!needErr&&<div className="dim" style={{fontSize:12,marginBottom:10}}>Calculating work order balance…</div>}
 
     {showCats.length===0&&<TableWrap><table><tbody><tr><td><Empty/></td></tr></tbody></table></TableWrap>}
 
